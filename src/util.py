@@ -24,6 +24,10 @@ def parse_config_version(version: str) -> tuple[str, str]:
 
 def convert_dtype(dtype: str) -> torch.dtype:
     match dtype:
+        case "int8":
+            return torch.int8
+        case "fp8":
+            return torch.float8_e4m3fn
         case "bf16":
             return torch.bfloat16
         case "fp16":
@@ -42,22 +46,143 @@ def load_model(name: str, device: torch.device, dtype: torch.dtype):
     return model
 
 
-def load_graph_model(name: str, device: torch.device, dtype: torch.dtype):
+
+
+class Int8Linear(torch.nn.Module):
+    """INT8 weight-only linear layer using torch._weight_int8pack_mm.
+
+    Stores weights as INT8 with per-channel scales. During forward,
+    performs fused dequant + matmul via native PyTorch op (CUDA Graph compatible).
+    """
+
+    def __init__(self, linear: torch.nn.Linear):
+        super().__init__()
+        w = linear.weight.data  # [out_features, in_features]
+        scale = w.abs().amax(dim=1) / 127.0  # [out_features]
+        scale = scale.clamp(min=1e-8)
+        w_int8 = (w / scale.unsqueeze(1)).round().clamp(-128, 127).to(torch.int8)
+        self.register_buffer("weight_int8", w_int8)
+        self.register_buffer("scale", scale.to(w.dtype))
+        self.bias = linear.bias
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        orig_dtype = x.dtype
+        x_2d = x.view(-1, orig_shape[-1])
+        out = torch._weight_int8pack_mm(x_2d, self.weight_int8, self.scale)
+        if self.bias is not None:
+            out = out + self.bias
+        return out.view(*orig_shape[:-1], out.shape[-1]).to(orig_dtype)
+
+
+def _quantize_int8(model: torch.nn.Module):
+    """Replace all nn.Linear layers with Int8Linear (in-place)."""
+    for name, child in model.named_children():
+        if isinstance(child, torch.nn.Linear):
+            setattr(model, name, Int8Linear(child))
+        else:
+            _quantize_int8(child)
+
+
+def load_graph_model(
+    name: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    quantize: str = "none",
+    max_n_beams: int = 64,
+):
+    # GPTQ path: load pre-quantized model via gptqmodel/transformers
+    if quantize == "gptq":
+        return _load_gptq_model(name, device)
+
+    legacy_int8 = dtype == torch.int8 and quantize == "none"
+    load_dtype = torch.float16 if (legacy_int8 or quantize != "none") else dtype
+
+    kwargs = {"torch_dtype": load_dtype, "device_map": device}
+
     if "llama" in name.lower() or "vicuna" in name.lower():
-        model = LlamaForCausalLM.from_pretrained(
-            name, torch_dtype=dtype, device_map=device
-        )
+        model = LlamaForCausalLM.from_pretrained(name, **kwargs)
     elif "qwen3" in name.lower():
-        model = Qwen3ForCausalLM.from_pretrained(
-            name, torch_dtype=dtype, device_map=device
-        )
+        model = Qwen3ForCausalLM.from_pretrained(name, **kwargs)
     else:
         raise ValueError(
             f"Unsupported model: {name}. Only Llama and Qwen models are supported."
         )
 
+    if legacy_int8:
+        _quantize_int8(model)
+    elif quantize.startswith("trt_"):
+        from quantize import quantize_model
+
+        method = quantize.removeprefix("trt_")  # "w8a8" or "w8a16"
+        n = quantize_model(
+            model, method=method, max_batch=max_n_beams, mode="fused_mlp",
+        )
+        print(f"Replaced {n} MLP blocks with TRT fused {method.upper()}")
+
     model.eval()
     return model
+
+
+def _load_gptq_model(name: str, device: torch.device):
+    """
+    Load a GPTQ pre-quantized model by:
+    1. Loading GPTQ model via AutoModelForCausalLM (gets MarlinQuantLinear layers)
+    2. Loading specedge custom model from the base model
+    3. Swapping nn.Linear layers with MarlinQuantLinear from the GPTQ model
+    """
+    import logging
+
+    logger = logging.getLogger()
+
+    # Patch gptqmodel linalg warmup (cusolver compat issue on Jetson)
+    try:
+        import gptqmodel.utils.linalg_warmup as lw
+        lw._run_cholesky_and_eigh = lambda *a, **k: None
+        lw.run_torch_linalg_warmup = lambda *a, **k: None
+    except ImportError:
+        pass
+
+    from transformers import AutoModelForCausalLM, AutoConfig
+
+    # Step 1: Load GPTQ model to get quantized layers
+    logger.info("Loading GPTQ model: %s", name)
+    gptq_model = AutoModelForCausalLM.from_pretrained(name, device_map=device)
+
+    # Step 2: Infer base model name and load specedge custom model
+    # e.g., "Qwen/Qwen3-1.7B-GPTQ-Int8" -> "Qwen/Qwen3-1.7B"
+    base_name = name.rsplit("-GPTQ", 1)[0]
+    logger.info("Loading base model structure: %s", base_name)
+    custom_model = Qwen3ForCausalLM.from_pretrained(
+        base_name, torch_dtype=torch.float16, device_map=device
+    )
+
+    # Step 3: Replace Linear layers with MarlinQuantLinear from GPTQ model
+    replaced = 0
+    gptq_modules = dict(gptq_model.named_modules())
+    for module_name, custom_module in custom_model.named_modules():
+        if module_name in gptq_modules:
+            gptq_module = gptq_modules[module_name]
+            if type(gptq_module).__name__ == "MarlinQuantLinear":
+                # Navigate to parent and replace
+                parts = module_name.rsplit(".", 1)
+                if len(parts) == 2:
+                    parent_name, child_name = parts
+                    parent = custom_model.get_submodule(parent_name)
+                else:
+                    parent = custom_model
+                    child_name = parts[0]
+                setattr(parent, child_name, gptq_module)
+                replaced += 1
+
+    logger.info("Replaced %d layers with MarlinQuantLinear", replaced)
+
+    del gptq_model
+    torch.cuda.empty_cache()
+
+    custom_model.eval()
+    return custom_model
+
 
 
 def load_tokenizer(name: str):
@@ -131,9 +256,10 @@ def warn_not_commit():
             check=True,
         )
         if result.stdout.strip():
+            indented = result.stdout.replace('\n', '\n  ')
             print(
                 "Warning: There are uncommitted changes \n\n"
-                f"{result.stdout.replace('\n', '\n  ')}"
+                f"{indented}"
             )
             proceed = input("Do you want to proceed? (y/N): ")
             if proceed.lower() != "y":

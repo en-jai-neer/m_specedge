@@ -3,6 +3,7 @@ import random
 from pathlib import Path
 
 import grpc
+import torch
 
 import log
 import util
@@ -26,13 +27,17 @@ async def main():
         name=config.draft_model,
         device=config.device,
         dtype=config.dtype,
+        quantize=config.quantize,
+        max_n_beams=config.max_n_beams,
     )
 
-    logger.info("Initializing engine")
+    use_cuda_graph = config.dtype != torch.int8 and config.quantize in ("none", "gptq")
+    logger.info("Initializing engine (CUDA graph: %s)", use_cuda_graph)
     engine = GraphEngine(
         model=draft_model,
         max_len=config.max_len,
         max_n_beams=config.max_n_beams,
+        use_cuda_graph=use_cuda_graph,
     )
 
     logger.info("Initializing tokenizer %s", config.draft_model)

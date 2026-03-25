@@ -3,9 +3,15 @@ import json
 import logging
 import logging.config
 import logging.handlers
+import sys
 import weakref
 from pathlib import Path
-from typing import ClassVar, Optional, Self
+from typing import ClassVar, Optional
+
+if sys.version_info >= (3, 11):
+    from typing import Self
+else:
+    from typing_extensions import Self
 
 RESULT_DATA_PREFIX = "_data"
 
@@ -45,7 +51,10 @@ def log_unexpected_exception():
 
 
 def configure_logging(log_config: dict):
-    logging.config.dictConfig(log_config)
+    if sys.version_info >= (3, 12):
+        logging.config.dictConfig(log_config)
+    else:
+        _configure_logging_compat(log_config)
 
 
 def get_default_log_config(log_dir: Path, file_name: str):
@@ -58,55 +67,109 @@ def get_default_log_config(log_dir: Path, file_name: str):
     log_file_path = log_dir / f"{file_name}.log"
     result_file_path = log_dir / f"{file_name}.jsonl"
 
+    if sys.version_info >= (3, 12):
+        return {
+            "version": 1,
+            "formatters": {
+                "iso": {"()": f"{__name__}.ISOFormatter"},
+                "simple": {
+                    "datefmt": "%H:%M:%S",
+                    "format": "%(asctime)s.%(msecs)03d %(levelname)-8s %(message)s",
+                },
+            },
+            "handlers": {
+                "console": {
+                    "class": "logging.StreamHandler",
+                    "formatter": "simple",
+                    "level": "INFO",
+                    "stream": "ext://sys.stderr",
+                },
+                "file": {
+                    "()": f"{__name__}.FileHandler",
+                    "file_path": log_file_path,
+                    "formatter": "iso",
+                    "level": "DEBUG",
+                },
+                "queue_handler": {
+                    "class": "logging.handlers.QueueHandler",
+                    "handlers": ["console", "file"],
+                    "listener": f"{__name__}.QueueListener",
+                    "queue": {"()": "multiprocessing.Queue", "maxsize": -1},
+                    "respect_handler_level": True,
+                },
+                "result": {
+                    "()": f"{__name__}.ResultHandler",
+                    "file_path": result_file_path,
+                },
+                "result_queue_handler": {
+                    "class": "logging.handlers.QueueHandler",
+                    "handlers": ["result"],
+                    "listener": f"{__name__}.QueueListener",
+                    "queue": {"()": "multiprocessing.Queue", "maxsize": -1},
+                },
+            },
+            "loggers": {
+                "custom_log_result": {
+                    "handlers": ["result_queue_handler"],
+                    "level": "INFO",
+                    "propagate": False,
+                },
+                "root": {"handlers": ["queue_handler"], "level": "DEBUG"},
+            },
+        }
+
+    # Python <3.12: use handlers directly (no QueueHandler in dictConfig)
     return {
         "version": 1,
-        "formatters": {
-            "iso": {"()": f"{__name__}.ISOFormatter"},
-            "simple": {
-                "datefmt": "%H:%M:%S",
-                "format": "%(asctime)s.%(msecs)03d %(levelname)-8s %(message)s",
-            },
-        },
-        "handlers": {
-            "console": {
-                "class": "logging.StreamHandler",
-                "formatter": "simple",
-                "level": "INFO",
-                "stream": "ext://sys.stderr",
-            },
-            "file": {
-                "()": f"{__name__}.FileHandler",
-                "file_path": log_file_path,
-                "formatter": "iso",
-                "level": "DEBUG",
-            },
-            "queue_handler": {
-                "class": "logging.handlers.QueueHandler",
-                "handlers": ["console", "file"],
-                "listener": f"{__name__}.QueueListener",
-                "queue": {"()": "multiprocessing.Queue", "maxsize": -1},
-                "respect_handler_level": True,
-            },
-            "result": {
-                "()": f"{__name__}.ResultHandler",
-                "file_path": result_file_path,
-            },
-            "result_queue_handler": {
-                "class": "logging.handlers.QueueHandler",
-                "handlers": ["result"],
-                "listener": f"{__name__}.QueueListener",
-                "queue": {"()": "multiprocessing.Queue", "maxsize": -1},
-            },
-        },
-        "loggers": {
-            "custom_log_result": {
-                "handlers": ["result_queue_handler"],
-                "level": "INFO",
-                "propagate": False,
-            },
-            "root": {"handlers": ["queue_handler"], "level": "DEBUG"},
-        },
+        "_log_file_path": str(log_file_path),
+        "_result_file_path": str(result_file_path),
     }
+
+
+def _configure_logging_compat(log_config: dict):
+    import multiprocessing
+
+    log_file_path = Path(log_config["_log_file_path"])
+    result_file_path = Path(log_config["_result_file_path"])
+
+    # formatters
+    iso_formatter = ISOFormatter()
+    simple_formatter = logging.Formatter(
+        fmt="%(asctime)s.%(msecs)03d %(levelname)-8s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    # handlers
+    console = logging.StreamHandler(sys.stderr)
+    console.setFormatter(simple_formatter)
+    console.setLevel(logging.INFO)
+
+    file_handler = FileHandler(log_file_path)
+    file_handler.setFormatter(iso_formatter)
+    file_handler.setLevel(logging.DEBUG)
+
+    result_handler = ResultHandler(result_file_path)
+
+    # queue handler for root logger
+    q = multiprocessing.Queue(-1)
+    queue_handler = logging.handlers.QueueHandler(q)
+    QueueListener(q, console, file_handler, respect_handler_level=True)
+
+    # queue handler for result logger
+    rq = multiprocessing.Queue(-1)
+    result_queue_handler = logging.handlers.QueueHandler(rq)
+    QueueListener(rq, result_handler)
+
+    # root logger
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+    root.addHandler(queue_handler)
+
+    # result logger
+    result_logger = logging.getLogger("custom_log_result")
+    result_logger.setLevel(logging.INFO)
+    result_logger.propagate = False
+    result_logger.addHandler(result_queue_handler)
 
 
 def _formatTime(record, datefmt=None):

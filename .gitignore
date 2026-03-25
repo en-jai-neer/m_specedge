@@ -17,3 +17,7 @@ config/*
 !config/auto_batch.example.yaml
 !config/server_only.example.yaml
 !config/specedge.example.yaml
+.trt_cache/
+.venv_jetson/
+.claude/
+marlin/

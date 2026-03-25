@@ -63,7 +63,10 @@ def _load_config(config_file: Path):
 
     target_model = config_yaml["server"]["target_model"]
     device = config_yaml["server"]["device"]
-    dtype = config_yaml["base"]["dtype"]
+    if config_yaml["base"].get("dtype"):
+        dtype = config_yaml["base"]["dtype"]
+    else: 
+        dtype = config_yaml["server"]["dtype"]
     temperature = config_yaml["server"]["temperature"]
 
     max_batch_size = config_yaml["server"]["max_batch_size"]

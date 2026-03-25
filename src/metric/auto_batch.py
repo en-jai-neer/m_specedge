@@ -36,11 +36,11 @@ def overall_analysis(df: pl.DataFrame):
         "forward": {
             "prefill": (
                 df.filter(pl.col("prefill_cnt") != 0).select("forward_t").mean().item(),
-                df.filter(pl.col("prefill_cnt") != 0).select("forward_t").std().item(),
+                df.filter(pl.col("prefill_cnt") != 0).select("forward_t").std().item() or 0.0,
             ),
             "non-prefill": (
                 df.filter(pl.col("prefill_cnt") == 0).select("forward_t").mean().item(),
-                df.filter(pl.col("prefill_cnt") == 0).select("forward_t").std().item(),
+                df.filter(pl.col("prefill_cnt") == 0).select("forward_t").std().item() or 0.0,
             ),
         },
         "running_time": df.filter(pl.col("prefill_cnt") == 0)

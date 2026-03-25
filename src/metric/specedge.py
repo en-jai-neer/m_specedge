@@ -256,6 +256,15 @@ def overall_analysis(server_df: pl.DataFrame, client_df: pl.DataFrame, subset: s
             .count()
             .item()
             / client_df.select("target.prev_proactive").count().item(),
+            "depth_reduction_ratio": client_df.filter(
+                pl.col("target.proactive_depth_reduction") > 0
+            )
+            .select("target.proactive_depth_reduction")
+            .count()
+            .item()
+            / client_df.select("target.proactive_depth_reduction").count().item()
+            if "target.proactive_depth_reduction" in client_df.columns
+            else 0.0,
         },
         "tokens": {
             "generated": client_df.select("num_accepted_tokens").sum().item(),
@@ -395,6 +404,10 @@ def print_table(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: str):
         "Accept Tokens",
         f"{metrics['tokens']['accepted'][0]:.2f}",
         f"{metrics['tokens']['accepted'][1]:.2f}",
+    )
+    overall_table.add_row(
+        "Depth Reduction Ratio",
+        f"{metrics['proactive']['depth_reduction_ratio'] * 100:.3f} %",
     )
     overall_table.add_section()
     overall_table.add_row(

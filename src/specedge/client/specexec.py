@@ -33,7 +33,7 @@ class SpecExecClient:
         self._target_time_mode = "no-sync" if self._optimization >= 2 else "sync"
 
         self._device = config.device
-        self._dtype = config.dtype
+        self._dtype = config.compute_dtype 
 
         self._max_n_beams = config.max_n_beams
         self._max_beam_len = config.max_beam_len
@@ -157,6 +157,7 @@ class SpecExecClient:
                     "prefill": target_stats["prefill"],
                     "proactive": target_stats["proactive"],
                     "prev_proactive": target_stats["previous_proactive"],
+                    "proactive_depth_reduction": target_stats["proactive_depth_reduction"],
                 },
                 "num_accepted_tokens": target_stats["num_accepted_tokens"],
             }
@@ -391,6 +392,26 @@ class SpecExecClient:
             input_token_map_bool = target_token_map_bool.clone()
             input_token_map_bool[target_parent_indices] = True
 
+            # Ensure input doesn't exceed server's max_n_beams + 1
+            n_input = input_token_map_bool.sum().item()
+            if n_input > self._max_n_beams + 1:
+                # Drop lowest-logprob non-prefix PROCESSED nodes to fit
+                excess = int(n_input - (self._max_n_beams + 1))
+                non_prefix_processed = target_token_indices
+                if non_prefix_processed.numel() > excess:
+                    drop_indices = (
+                        self._tree.logprobs[non_prefix_processed]
+                        .topk(k=excess, largest=False)
+                        .indices
+                    )
+                    drop_tree_indices = non_prefix_processed[drop_indices]
+                    target_token_map_bool[drop_tree_indices] = False
+                    input_token_map_bool[drop_tree_indices] = False
+                    target_token_indices = torch.where(target_token_map_bool)[0]
+                    target_parent_indices = self._tree.parents[: self._tree.end][
+                        target_token_map_bool
+                    ]
+
             input_ids = self._tree.tokens[: self._tree.end][
                 input_token_map_bool
             ].unsqueeze(0)
@@ -399,6 +420,9 @@ class SpecExecClient:
             ].unsqueeze(0)
             cache_seq_indices = torch.where(input_token_map_bool)[0]
             attention_mask = self._tree.amask[..., cache_seq_indices, :]
+
+        self._logger.info("validate_tree: input_ids shape=%s, tree.end=%s, tree.prefix_len=%s",
+                          input_ids.shape, self._tree.end, self._tree.prefix_len)
 
         with util.Timing(device=self._device, mode=self._target_time_mode) as wait_t:
             prefix = self._prompt if prefill else None
@@ -417,12 +441,14 @@ class SpecExecClient:
             )
             await asyncio.sleep(0.00001)
 
+            proactive_depth_reduction = 0
             if self._proactive_client is not None:
                 (
                     root_leaf_idx,
                     root_token_id,
                     proactive_tree_prefix_len,
                     proactive_tree_end,
+                    proactive_depth_reduction,
                 ) = self._proactive_client.draft()
 
             selection, prefill_cnt = (
@@ -483,18 +509,82 @@ class SpecExecClient:
             if self._proactive_client is not None:
                 self._previous_proactive_draft = self._proactive_draft
 
+            # Check proactive match, accounting for depth reduction
+            proactive_match = False
             if (
                 self._proactive_client is not None
                 and root_leaf_idx is not None  # type: ignore
-                and root_leaf_idx == last_accepted_token_idx  # type: ignore
-                and extra_token_id == root_token_id  # type: ignore
             ):
+                if proactive_depth_reduction == 0:
+                    # Standard match: anchor is last accepted, bonus token
+                    # matches predicted token
+                    proactive_match = (
+                        root_leaf_idx == last_accepted_token_idx  # type: ignore
+                        and extra_token_id == root_token_id  # type: ignore
+                    )
+                elif fresh_token_indices.numel() > proactive_depth_reduction:
+                    # Depth-reduced match: anchor is N steps back in accepted
+                    # path, and the token at anchor+1 matches predicted token
+                    match_anchor = fresh_token_indices[
+                        -(1 + proactive_depth_reduction)
+                    ]
+
+                    if (
+                        self._proactive_client._multi_child_tokens is not None
+                    ):
+                        # Multi-child mode: check if last accepted token
+                        # is among ANY of the proactive tree's children
+                        last_accepted_token = self._tree.tokens[
+                            fresh_token_indices[-proactive_depth_reduction]
+                        ]
+                        proactive_match = (
+                            root_leaf_idx == match_anchor  # type: ignore
+                            and (
+                                last_accepted_token
+                                == self._proactive_client._multi_child_tokens
+                            ).any()
+                        )
+                    else:
+                        # Single-child mode: exact token match
+                        match_token = self._tree.tokens[
+                            fresh_token_indices[-proactive_depth_reduction]
+                        ]
+                        proactive_match = (
+                            root_leaf_idx == match_anchor  # type: ignore
+                            and match_token == root_token_id  # type: ignore
+                        )
+
+            if proactive_match:
                 self._proactive_draft = True
+                if proactive_depth_reduction > 0:
+                    # Truncate accepted path: remove the last depth_reduction
+                    # fresh tokens that overlap with the proactive tree
+                    proactive_seq_mask = best_seq_mask.clone()
+                    for i in range(proactive_depth_reduction):
+                        proactive_seq_mask[fresh_token_indices[-(i + 1)]] = False
+                else:
+                    proactive_seq_mask = best_seq_mask
                 self._reorder_by_sequence_proactive(
-                    best_seq_mask,
+                    proactive_seq_mask,
                     proactive_tree_prefix_len,  # type: ignore
                     proactive_tree_end,  # type: ignore
                 )
+                if proactive_depth_reduction > 0:
+                    # Depth-reduced proactive doesn't include the bonus token
+                    # (unlike depth_reduction=0 where the bonus IS the first
+                    # proactive node). Add it as an extra candidate so the
+                    # next step's tree has the server's best prediction.
+                    self._tree.add(
+                        token_ids=extra_token_id,
+                        token_positions=self._tree.positions[
+                            self._tree.prefix_len - 1
+                        ]
+                        + 1,
+                        parent_indices=torch.tensor(
+                            [self._tree.prefix_len - 1], device=self._device
+                        ),
+                        logprobs=torch.tensor([0.0], device=self._device),
+                    )
             else:
                 self._proactive_draft = False
                 self._reorder_by_sequence(best_seq_mask)
@@ -523,6 +613,9 @@ class SpecExecClient:
             if self._proactive_client
             else False,
             "proactive": self._proactive_draft if self._proactive_client else False,
+            "proactive_depth_reduction": proactive_depth_reduction
+            if self._proactive_client
+            else 0,
         }
 
         return fresh_token_ids, stats
@@ -642,8 +735,22 @@ class SpecExecClient:
             ..., self._tree.prefix_len : self._tree.end, : self._tree.prefix_len
         ] = 1.0
 
-        src_indices = seq_mask[: self._tree.prefix_len]
-        src_indices = torch.where(src_indices)[0]
-        dst_indices = torch.arange(src_indices.size(-1), device=self._device)
+        # Gather KV cache for both accepted prefix and proactive tree.
+        # seq_indices (computed above) has ALL accepted path positions,
+        # not just ones within the new prefix range.
+        accepted_dst = torch.arange(
+            seq_indices.size(-1), device=self._device
+        )
+        proactive_src = torch.arange(
+            proactive_tree_prefix_len, proactive_tree_end, device=self._device
+        )
+        proactive_dst = torch.arange(
+            new_prefix_len,
+            new_prefix_len + proactive_tree_end - proactive_tree_prefix_len,
+            device=self._device,
+        )
 
-        self._engine.gather(src_indices, dst_indices)
+        self._engine.gather(
+            torch.cat([seq_indices, proactive_src]),
+            torch.cat([accepted_dst, proactive_dst]),
+        )

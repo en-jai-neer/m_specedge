@@ -96,6 +96,11 @@ class SpecEdgeClientConfig(metaclass=_ConfigMeta):
         cls.draft_model = cls._from_env("SPECEDGE_DRAFT_MODEL")
         cls.device = torch.device(cls._from_env("SPECEDGE_DEVICE"))
         cls.dtype = util.convert_dtype(cls._from_env("SPECEDGE_DTYPE"))
+        cls.compute_dtype = torch.float16 if cls.dtype == torch.int8 else cls.dtype
+        try:
+            cls.quantize = cls._from_env("SPECEDGE_QUANTIZE")
+        except ValueError:
+            cls.quantize = "none"
         cls.reasoning = cls._from_env("SPECEDGE_REASONING") == "True"
 
         # dataset configuration
@@ -117,6 +122,30 @@ class SpecEdgeClientConfig(metaclass=_ConfigMeta):
             cls._from_env("SPECEDGE_PROACTIVE_MAX_BRANCH_WIDTH")
         )
         cls.proactive_max_budget = int(cls._from_env("SPECEDGE_PROACTIVE_MAX_BUDGET"))
+        try:
+            cls.proactive_confidence_threshold = float(
+                cls._from_env("SPECEDGE_PROACTIVE_CONFIDENCE_THRESHOLD")
+            )
+        except ValueError:
+            cls.proactive_confidence_threshold = None
+        try:
+            cls.proactive_max_depth_reduction = int(
+                cls._from_env("SPECEDGE_PROACTIVE_MAX_DEPTH_REDUCTION")
+            )
+        except ValueError:
+            cls.proactive_max_depth_reduction = 1
+        try:
+            cls.proactive_depth_reduction_mode = cls._from_env(
+                "SPECEDGE_PROACTIVE_DEPTH_REDUCTION_MODE"
+            )
+        except ValueError:
+            cls.proactive_depth_reduction_mode = "single"
+        try:
+            cls.proactive_multi_child_limit = int(
+                cls._from_env("SPECEDGE_PROACTIVE_MULTI_CHILD_LIMIT")
+            )
+        except ValueError:
+            cls.proactive_multi_child_limit = None
 
         # token generation configuration
         cls.max_new_tokens = int(cls._from_env("SPECEDGE_MAX_NEW_TOKENS"))
@@ -214,7 +243,7 @@ class SpecEdgeBatchServerConfig(metaclass=_ConfigMeta):
         cls.max_n_beams = int(cls._from_env("SPECEDGE_MAX_N_BEAMS"))
         cls.max_budget = int(cls._from_env("SPECEDGE_MAX_BUDGET"))
         cls.num_clients = int(cls._from_env("SPECEDGE_NUM_CLIENTS"))
-        cls.cache_prefill = cls._from_env("SPECEDGE_CACHE_PREFILL") == "True"
+        cls.cache_prefill = True #cls._from_env("SPECEDGE_CACHE_PREFILL") == "True"
 
         cls._initialized = True
 

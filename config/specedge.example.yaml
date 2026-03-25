@@ -13,15 +13,16 @@ server:
   device: cuda:0
   temperature: 0.7
   max_batch_size: 1
-  num_clients: 2
+  num_clients: 1
   batch_type: static
   cache_prefill: true
 client:
-  host: 127.0.0.1:8000
+  host: localhost:8000 #127.0.0.1:8000
   process_name: client
   draft_model: Qwen/Qwen3-1.7B
   dataset: specbench
   reasoning: False
+  quantize: none  # none, gptq, trt_w8a8, trt_w8a16
   sample_req_cnt: 8
   req_offset: 0
   max_n_beams: 32
@@ -34,9 +35,13 @@ client:
     max_beam_len: 3
     max_branch_width: 16
     max_budget: 32
+    confidence_threshold: -3.0  # accumulated logprob threshold; if best leaf is below this, start proactive from shallower depth
+    max_depth_reduction: 1     # max levels to fall back (1 or 2); null to disable depth reduction
+    depth_reduction_mode: single  # single: pick best child; multi: use existing children at target depth
+    multi_child_limit: 4         # max children to copy in multi mode (null for no limit)
+    # Note: multi mode trades depth for width; only beneficial with large budgets
   max_new_tokens: 64
-  max_request_num: -1
+  max_request_num: 24 #-1
 node:
   localhost:
   - device: cuda:0
-  - device: cuda:1

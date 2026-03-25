@@ -107,6 +107,10 @@ class KVCache:
 
         return self.k_cache[layer_idx], self.v_cache[layer_idx]
 
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        """Required by HuggingFace transformers Cache interface."""
+        return 0
+
     def clear(self, batch_indices: Optional[torch.Tensor] = None):
         if batch_indices is not None:
             batch_indices = batch_indices.to(self.device)

@@ -1,0 +1,2 @@
+cuda-toolkit==12.6.3
+nvidia-cublas-cu12==12.6.4.1

@@ -2,6 +2,7 @@ import argparse
 import subprocess
 import sys
 from pathlib import Path
+import socket
 
 import yaml
 
@@ -17,7 +18,10 @@ def main(config_file: str):
     # base configuration
     result_path = config["base"]["result_path"]
     exp_name = config["base"]["exp_name"]
-    dtype = config["base"]["dtype"]
+    if config["base"].get("dtype"):
+        dtype = config["base"]["dtype"]
+    else:
+        dtype = config["client"]["dtype"]
     seed = config["base"]["seed"]
     ssh_key = config["base"]["ssh_key"]
     optimization = config["opt"]
@@ -46,6 +50,7 @@ def main(config_file: str):
     req_offset = config["client"]["req_offset"]
     sample_req_cnt = config["client"]["sample_req_cnt"]
     reasoning = config["client"]["reasoning"]
+    quantize = config["client"].get("quantize", "none") or "none"
 
     logger.debug("draft_model: %s", draft_model)
     logger.debug("dataset: %s", dataset)
@@ -61,12 +66,17 @@ def main(config_file: str):
     proactive_max_beam_len = config["client"]["proactive"]["max_beam_len"]
     proactive_max_branch_width = config["client"]["proactive"]["max_branch_width"]
     proactive_max_budget = config["client"]["proactive"]["max_budget"]
+    proactive_confidence_threshold = config["client"]["proactive"].get("confidence_threshold", "null")
+    proactive_max_depth_reduction = config["client"]["proactive"].get("max_depth_reduction", "null")
+    proactive_depth_reduction_mode = config["client"]["proactive"].get("depth_reduction_mode", "single")
+    proactive_multi_child_limit = config["client"]["proactive"].get("multi_child_limit", "null")
 
     logger.debug("proactive_type: %s", proactive_type)
     logger.debug("proactive_max_n_beams: %s", proactive_max_n_beams)
     logger.debug("proactive_max_beam_len: %s", proactive_max_beam_len)
     logger.debug("proactive_max_branch_width: %s", proactive_max_branch_width)
     logger.debug("proactive_max_budget: %s", proactive_max_budget)
+    logger.debug("proactive_confidence_threshold: %s", proactive_confidence_threshold)
 
     # experiment configuration
     max_new_tokens = config["client"]["max_new_tokens"]
@@ -104,6 +114,10 @@ def main(config_file: str):
                 "SPECEDGE_PROACTIVE_MAX_BEAM_LEN": proactive_max_beam_len,
                 "SPECEDGE_PROACTIVE_MAX_BRANCH_WIDTH": proactive_max_branch_width,
                 "SPECEDGE_PROACTIVE_MAX_BUDGET": proactive_max_budget,
+                "SPECEDGE_PROACTIVE_CONFIDENCE_THRESHOLD": proactive_confidence_threshold,
+                "SPECEDGE_PROACTIVE_MAX_DEPTH_REDUCTION": proactive_max_depth_reduction,
+                "SPECEDGE_PROACTIVE_DEPTH_REDUCTION_MODE": proactive_depth_reduction_mode,
+                "SPECEDGE_PROACTIVE_MULTI_CHILD_LIMIT": proactive_multi_child_limit,
                 "SPECEDGE_MAX_NEW_TOKENS": max_new_tokens,
                 "SPECEDGE_MAX_REQUEST_NUM": max_request_num,
                 "SPECEDGE_REQ_OFFSET": req_offset,
@@ -111,6 +125,7 @@ def main(config_file: str):
                 "SPECEDGE_HOST": host,
                 "SPECEDGE_CLIENT_IDX": client_idx,
                 "SPECEDGE_REASONING": reasoning,
+                "SPECEDGE_QUANTIZE": quantize,
             }
 
             cmd = f"cd {SPECEDGE_ROOT} && "
@@ -118,15 +133,27 @@ def main(config_file: str):
             for key, value in env_vars.items():
                 cmd += f'export {key}="{value}" && '
 
-            cmd += "bash ./script/client.sh"
+            if "rudi" in socket.gethostname():                                                                                                                                                                 
+                cmd += "bash ./script_jetson/client.sh"  
+            else:
+                cmd += "bash ./script/client.sh"
 
             logger.debug("cmd: %s", cmd)
-            process = subprocess.Popen(  # noqa: S603
-                ["ssh", "-i", ssh_key, node_name, cmd],  # noqa: S607
-                stdout=subprocess.PIPE,
-                stderr=sys.stderr.buffer,
-                text=True,
-            )
+            print("here!", ssh_key, node_name, cmd)
+            if node_name == "localhost":
+                process = subprocess.Popen(  # noqa: S603
+                    ["bash", "-c", cmd],  # noqa: S607
+                    stdout=subprocess.PIPE,
+                    stderr=sys.stderr.buffer,
+                    text=True,
+                )
+            else:
+                process = subprocess.Popen(  # noqa: S603
+                    ["ssh", "-i", ssh_key, node_name, cmd],  # noqa: S607
+                    stdout=subprocess.PIPE,
+                    stderr=sys.stderr.buffer,
+                    text=True,
+                )
 
             ssh_processes[client_idx] = process
             client_idx += 1

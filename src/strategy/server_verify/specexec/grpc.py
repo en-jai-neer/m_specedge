@@ -434,6 +434,15 @@ class InferenceController:
         prefill_indices: list[tuple[int, int]] = []
         self._engine._past_key_values.clear()
 
+        # Zero buffers and set padded cache_seq_indices to a safe position
+        # so padded beams don't corrupt KV cache entries actual beams attend to
+        self._input_ids.zero_()
+        self._position_ids.zero_()
+        self._parent_indices.zero_()
+        self._cache_seq_indices.fill_(self._max_len - 1)
+        self._attention_mask.zero_()
+        actual_n_beams_per_batch = [0] * self._batch_size
+
         for batch_idx, req in enumerate(batch):
             client_idx = req.client_idx
             self._client_indices[batch_idx] = client_idx
@@ -444,26 +453,25 @@ class InferenceController:
             else:
                 self._iter_idx[req.client_idx] += 1
 
-            self._input_ids[batch_idx].copy_(
-                util.decode(req.input_ids, self._device, torch.long, (-1,))
+            # Decode actual tensors (may be smaller than max_n_beams)
+            input_ids = util.decode(req.input_ids, self._device, torch.long, (-1,))
+            position_ids = util.decode(req.position_ids, self._device, torch.long, (-1,))
+            parent_indices = util.decode(req.parent_indices, self._device, torch.long, (-1,))
+            cache_seq_indices = util.decode(req.cache_seq_indices, self._device, torch.long, (-1,))
+            attention_mask = util.decode(
+                req.attention_mask, self._device, self._dtype, (1, -1, self._max_len)
             )
-            self._position_ids[batch_idx].copy_(
-                util.decode(req.position_ids, self._device, torch.long, (-1,))
-            )
-            self._parent_indices[batch_idx].copy_(
-                util.decode(req.parent_indices, self._device, torch.long, (-1,))
-            )
-            self._cache_seq_indices[batch_idx].copy_(
-                util.decode(req.cache_seq_indices, self._device, torch.long, (-1,))
-            )
-            self._attention_mask[batch_idx].copy_(
-                util.decode(
-                    req.attention_mask,
-                    self._device,
-                    self._dtype,
-                    (1, -1, self._max_len),
-                )
-            )
+
+            actual_n_beams = input_ids.size(0)
+            actual_budget = parent_indices.size(0)
+            actual_n_beams_per_batch[batch_idx] = actual_n_beams
+
+            # Copy into pre-allocated buffers (pad remainder stays zero/safe)
+            self._input_ids[batch_idx, :actual_n_beams].copy_(input_ids)
+            self._position_ids[batch_idx, :actual_n_beams].copy_(position_ids)
+            self._parent_indices[batch_idx, :actual_budget].copy_(parent_indices)
+            self._cache_seq_indices[batch_idx, :actual_n_beams].copy_(cache_seq_indices)
+            self._attention_mask[batch_idx, :, :actual_n_beams, :].copy_(attention_mask)
 
             if not req.prefill:
                 self._engine._past_key_values.k_cache[:, batch_idx, ...].copy_(
@@ -524,9 +532,10 @@ class InferenceController:
         for batch_idx, client_idx in enumerate(self._client_indices):
             if client_idx == -1:
                 continue
+            n = actual_n_beams_per_batch[batch_idx]
             self._resp_queue.put(
                 (
-                    (util.encode(selection[batch_idx]), len(prefill_indices)),
+                    (util.encode(selection[batch_idx, :n]), len(prefill_indices)),
                     client_idx.item(),
                 )
             )
@@ -552,7 +561,9 @@ class InferenceController:
         target_choices_list = []
         for batch_idx in range(self._batch_size):
             offset_b = self._cache_seq_indices[batch_idx, 0]
-            parent_indices_b = self._parent_indices[batch_idx] - offset_b
+            parent_indices_b = (self._parent_indices[batch_idx] - offset_b).clamp(
+                0, self._max_n_beams - 1
+            )
             target_choices_b = selection[batch_idx].flatten()[parent_indices_b]
             target_choices_list.append(target_choices_b)
         target_choices = torch.stack(target_choices_list)
