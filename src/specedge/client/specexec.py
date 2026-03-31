@@ -80,6 +80,15 @@ class SpecExecClient:
             # Whether Proactive Draft is executed in the current iter
             self._proactive_draft = False
 
+        # Phase switching (edge-only AR when confident)
+        self._phase_switching = config.phase_switching
+        self._phase_confidence_threshold = config.phase_confidence_threshold
+        self._phase_min_tokens = config.phase_min_tokens
+        self._in_edge_phase = False
+        self._edge_phase_tokens = 0
+        self._gap_token_ids = []  # tokens generated in edge phase (for server KV catch-up)
+        self._last_confidence = 0.0  # confidence from previous step (no extra forward)
+
     def _verify_configs(self):
         if self._proactive_type not in ["included", "excluded", "disabled"]:
             raise ValueError(f"Invalid proactive_type: {self._proactive_type}")
@@ -103,15 +112,36 @@ class SpecExecClient:
         eos_flag = False
 
         # speculative decoding phase
+        # Track accept rate for server→edge transition
+        _switched_to_edge = False
+
         while (
             self._prefix_tokens.numel()
             < self._max_new_tokens + self._num_original_tokens + warmup_tokens.numel()
             and not eos_flag
         ):
-            self._logger.debug(
-                "Speculative Decoding phase: req_idx=%d, step_idx=%d", req_idx, step_idx
-            )
-            fresh_tokens = await self._cycle(req_idx, step_idx)
+            # Server→Edge transition: after sufficient server-verified tokens,
+            # switch to edge-only if generation is stable
+            if (
+                self._phase_switching
+                and not _switched_to_edge
+                and self._last_confidence >= self._phase_confidence_threshold
+                and step_idx >= self._phase_min_tokens
+            ):
+                self._logger.info(
+                    "Server→Edge switch at step %d (confidence=%.3f)",
+                    step_idx, self._last_confidence,
+                )
+                _switched_to_edge = True
+
+            if _switched_to_edge:
+                fresh_tokens = self._edge_only_cycle(req_idx, step_idx)
+            else:
+                self._logger.debug(
+                    "Speculative Decoding phase: req_idx=%d, step_idx=%d",
+                    req_idx, step_idx,
+                )
+                fresh_tokens = await self._cycle(req_idx, step_idx)
 
             eos_positions = (fresh_tokens == self._tokenizer.eos_token_id).nonzero()
             if eos_positions.numel() > 0:
@@ -128,17 +158,40 @@ class SpecExecClient:
             self._logger.debug("Max new tokens reached.")
 
         self._logger.info("Finished generating sequence req_idx=%d", req_idx)
-        self._logger.info(
-            "Generated sequence: \n%s",
-            self._tokenizer.decode(self._prefix_tokens[0], skip_special_tokens=True),
+        # Decode only the generated portion (exclude prompt tokens)
+        generated_tokens = self._prefix_tokens[0, self._num_original_tokens:]
+        generated_text = self._tokenizer.decode(
+            generated_tokens, skip_special_tokens=True
         )
+        self._logger.info("Generated sequence: \n%s", generated_text)
+
+        # Log per-request summary with generated text (for accuracy evaluation)
+        req_summary = {
+            "type": "request_summary",
+            "client_idx": self._client_idx,
+            "req_idx": req_idx,
+            "total_steps": step_idx,
+            "generated_text": generated_text,
+            "switched_to_edge": _switched_to_edge,
+        }
+        # Score against benchmark ground truth if available
+        accuracy = util.score_benchmark_answer(req_idx, generated_text)
+        if accuracy is not None:
+            req_summary["accuracy"] = accuracy
+        self._result_logger.log(req_summary)
 
     async def _cycle(self, req_idx: int, step_idx: int, prefill=False) -> torch.Tensor:
+        # Note: Server→Edge phase switching is handled in generate() loop.
+        # The old Edge→Server switching code is disabled.
+        gap_tokens = None
+
         with util.Timing(device=self._device, mode="sync") as draft_t:
             draft_stats = self._grow_tree(prefill)
 
         with util.Timing(device=self._device, mode="sync") as target_t:
-            fresh_token_ids, target_stats = await self._validate_tree(req_idx, prefill)
+            fresh_token_ids, target_stats = await self._validate_tree(
+                req_idx, prefill, gap_tokens=gap_tokens
+            )
 
         self._result_logger.log(
             {
@@ -158,8 +211,103 @@ class SpecExecClient:
                     "proactive": target_stats["proactive"],
                     "prev_proactive": target_stats["previous_proactive"],
                     "proactive_depth_reduction": target_stats["proactive_depth_reduction"],
+                    "phase": "B",
                 },
                 "num_accepted_tokens": target_stats["num_accepted_tokens"],
+            }
+        )
+
+        return fresh_token_ids
+
+    def _should_use_edge_phase(self) -> bool:
+        """Check if current draft confidence is high enough for edge-only."""
+        if not self._phase_switching:
+            return False
+
+        # If already in edge phase, check max token limit
+        if self._in_edge_phase:
+            if self._edge_phase_tokens >= self._phase_min_tokens:
+                return False  # max tokens reached, exit Phase A
+            return self._last_confidence >= self._phase_confidence_threshold
+
+        # Not in edge phase: check if confidence is high enough to enter
+        return self._last_confidence >= self._phase_confidence_threshold
+
+    def _edge_only_cycle(self, req_idx: int, step_idx: int) -> torch.Tensor:
+        """Phase A: Generate one token using draft model only, no server."""
+        self._in_edge_phase = True
+
+        with util.Timing(device=self._device, mode="sync") as draft_t:
+            # Simple AR: get logits for last token, sample next
+            last_idx = self._tree.prefix_len - 1
+            input_ids = self._tree.tokens[last_idx].unsqueeze(0).unsqueeze(0)
+            position_ids = self._tree.positions[last_idx].unsqueeze(0).unsqueeze(0)
+            cache_batch = torch.zeros(1, dtype=torch.long, device=self._device)
+            cache_seq = torch.tensor([last_idx], dtype=torch.long, device=self._device)
+            attention_mask = self._tree.amask[..., last_idx:last_idx+1, :]
+
+            logits = self._engine.forward(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                cache_batch_indices=cache_batch,
+                cache_seq_indices=cache_seq,
+                attention_mask=attention_mask,
+            )
+
+            # Greedy select + record confidence (no extra forward needed)
+            probs = torch.softmax(logits[0, -1], dim=-1)
+            next_token = probs.argmax().unsqueeze(0)
+            self._last_confidence = probs.max().item()
+
+            # Update tree: add token as next prefix
+            self._tree.add(
+                token_ids=next_token,
+                token_positions=self._tree.positions[last_idx] + 1,
+                parent_indices=torch.tensor([last_idx], device=self._device),
+                logprobs=torch.tensor([0.0], device=self._device),
+            )
+            self._tree.prefix_len = self._tree.end
+            self._tree.status[: self._tree.prefix_len - 1] = self._tree.PROMPT
+            self._tree.status[self._tree.prefix_len - 1] = self._tree.CANDIDATE
+            # Rebuild causal attention mask for the extended prefix
+            self._tree._init_attention_mask()
+
+        fresh_token_ids = next_token.unsqueeze(0)
+        self._edge_phase_tokens += 1
+        self._gap_token_ids.append(next_token)
+
+        # Check if we should exit edge phase
+        if self._last_confidence < self._phase_confidence_threshold and \
+           self._edge_phase_tokens >= self._phase_min_tokens:
+            self._logger.debug(
+                "Phase A→B: confidence %.3f < threshold %.3f after %d tokens",
+                self._last_confidence, self._phase_confidence_threshold,
+                self._edge_phase_tokens,
+            )
+            self._in_edge_phase = False
+            self._edge_phase_tokens = 0
+
+        self._result_logger.log(
+            {
+                "client_idx": self._client_idx,
+                "req_idx": req_idx,
+                "step_idx": step_idx,
+                "draft": {
+                    "forward": [],
+                    "end_to_end": draft_t.elapsed,
+                },
+                "target": {
+                    "client_preprocess": 0,
+                    "client_wait": 0,
+                    "client_postprocess": 0,
+                    "end_to_end": 0,
+                    "prefill": 0,
+                    "proactive": False,
+                    "prev_proactive": False,
+                    "proactive_depth_reduction": 0,
+                    "phase": "A",
+                },
+                "num_accepted_tokens": 1,
             }
         )
 
@@ -374,7 +522,7 @@ class SpecExecClient:
         self._tree.gather(src_indices, dest_indices)
         self._engine.gather(src_indices, dest_indices)
 
-    async def _validate_tree(self, req_idx: int, prefill=False):
+    async def _validate_tree(self, req_idx: int, prefill=False, gap_tokens=None):
         self._logger.debug("Validating tree")
 
         with util.Timing(
@@ -392,11 +540,12 @@ class SpecExecClient:
             input_token_map_bool = target_token_map_bool.clone()
             input_token_map_bool[target_parent_indices] = True
 
-            # Ensure input doesn't exceed server's max_n_beams + 1
+            # Ensure input (+ gap tokens if Phase B) doesn't exceed server limit
+            n_gap_reserved = gap_tokens.numel() if gap_tokens is not None else 0
             n_input = input_token_map_bool.sum().item()
-            if n_input > self._max_n_beams + 1:
+            if n_input + n_gap_reserved > self._max_n_beams + 1:
                 # Drop lowest-logprob non-prefix PROCESSED nodes to fit
-                excess = int(n_input - (self._max_n_beams + 1))
+                excess = int(n_input + n_gap_reserved - (self._max_n_beams + 1))
                 non_prefix_processed = target_token_indices
                 if non_prefix_processed.numel() > excess:
                     drop_indices = (
@@ -421,11 +570,53 @@ class SpecExecClient:
             cache_seq_indices = torch.where(input_token_map_bool)[0]
             attention_mask = self._tree.amask[..., cache_seq_indices, :]
 
+        # Phase B entry: prepend gap tokens to verify input so server
+        # processes gap + tree in a single forward pass (no separate prefill)
+        n_gap = 0
+        if gap_tokens is not None and gap_tokens.numel() > 0:
+            n_gap = gap_tokens.numel()
+            gap_start = self._tree.prefix_len - n_gap
+
+            # Gap token positions and cache indices
+            gap_pos = torch.arange(
+                gap_start, gap_start + n_gap, device=self._device
+            )
+            gap_cache = gap_pos.clone()
+
+            # Gap attention: causal over prefix + previous gap tokens
+            gap_attn = torch.zeros(
+                1, 1, n_gap, self._engine.max_len,
+                dtype=self._dtype, device=self._device,
+            )
+            for i in range(n_gap):
+                gap_attn[0, 0, i, : gap_start + i + 1] = 1.0
+
+            # Tree candidates' attention: extend to also attend to gap tokens
+            # (already in tree.amask since gap tokens are part of prefix)
+
+            # Prepend gap to input
+            input_ids = torch.cat([
+                gap_tokens.unsqueeze(0),
+                input_ids,
+            ], dim=-1)
+            position_ids = torch.cat([
+                gap_pos.unsqueeze(0),
+                position_ids,
+            ], dim=-1)
+            cache_seq_indices = torch.cat([gap_cache, cache_seq_indices])
+            attention_mask = torch.cat([gap_attn, attention_mask], dim=2)
+
+            self._logger.info(
+                "Phase B: merged %d gap + %d tree = %d total input",
+                n_gap, input_ids.size(-1) - n_gap, input_ids.size(-1),
+            )
+
         self._logger.info("validate_tree: input_ids shape=%s, tree.end=%s, tree.prefix_len=%s",
                           input_ids.shape, self._tree.end, self._tree.prefix_len)
 
         with util.Timing(device=self._device, mode=self._target_time_mode) as wait_t:
             prefix = self._prompt if prefill else None
+
             target_result = asyncio.create_task(
                 self._validator.request(
                     client_idx=self._client_idx,
@@ -458,6 +649,10 @@ class SpecExecClient:
         with util.Timing(
             device=self._device, mode=self._target_time_mode
         ) as postprocess_t:
+            # If gap tokens were prepended, strip them from selection
+            if n_gap > 0:
+                selection = selection[n_gap:]
+
             interim_t = torch.ones_like(self._tree.tokens[: self._tree.end])
             interim_t[input_token_map_bool] = selection
 
@@ -602,6 +797,16 @@ class SpecExecClient:
             fresh_token_ids = torch.cat(
                 [fresh_token_ids, extra_token_id], dim=-1
             ).unsqueeze(0)
+
+        # Update confidence for phase switching decision.
+        # Use the logprobs from _grow_tree's last processed candidates
+        # as a proxy for current generation confidence.
+        if self._phase_switching and fresh_token_ids.numel() > 0:
+            # Confidence = how "easy" the accepted tokens were.
+            # Use acceptance rate as proxy: more accepted = more confident.
+            self._last_confidence = min(
+                fresh_token_ids.size(-1) / (self._max_beam_len + 1), 1.0
+            )
 
         stats = {
             "preprocess_t": preprocess_t.elapsed,

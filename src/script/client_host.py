@@ -66,6 +66,10 @@ def main(config_file: str):
     proactive_max_beam_len = config["client"]["proactive"]["max_beam_len"]
     proactive_max_branch_width = config["client"]["proactive"]["max_branch_width"]
     proactive_max_budget = config["client"]["proactive"]["max_budget"]
+    phase_switching = config["client"].get("phase_switching", False)
+    phase_confidence_threshold = config["client"].get("phase_confidence_threshold", 0.8)
+    phase_min_tokens = config["client"].get("phase_min_tokens", 4)
+
     proactive_confidence_threshold = config["client"]["proactive"].get("confidence_threshold", "null")
     proactive_max_depth_reduction = config["client"]["proactive"].get("max_depth_reduction", "null")
     proactive_depth_reduction_mode = config["client"]["proactive"].get("depth_reduction_mode", "single")
@@ -114,6 +118,9 @@ def main(config_file: str):
                 "SPECEDGE_PROACTIVE_MAX_BEAM_LEN": proactive_max_beam_len,
                 "SPECEDGE_PROACTIVE_MAX_BRANCH_WIDTH": proactive_max_branch_width,
                 "SPECEDGE_PROACTIVE_MAX_BUDGET": proactive_max_budget,
+                "SPECEDGE_PHASE_SWITCHING": str(phase_switching),
+                "SPECEDGE_PHASE_CONFIDENCE_THRESHOLD": str(phase_confidence_threshold),
+                "SPECEDGE_PHASE_MIN_TOKENS": str(phase_min_tokens),
                 "SPECEDGE_PROACTIVE_CONFIDENCE_THRESHOLD": proactive_confidence_threshold,
                 "SPECEDGE_PROACTIVE_MAX_DEPTH_REDUCTION": proactive_max_depth_reduction,
                 "SPECEDGE_PROACTIVE_DEPTH_REDUCTION_MODE": proactive_depth_reduction_mode,

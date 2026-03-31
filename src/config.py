@@ -134,6 +134,24 @@ class SpecEdgeClientConfig(metaclass=_ConfigMeta):
             )
         except ValueError:
             cls.proactive_max_depth_reduction = 1
+        cls.phase_switching = (
+            cls._from_env("SPECEDGE_PHASE_SWITCHING") == "True"
+            if "SPECEDGE_PHASE_SWITCHING" in os.environ
+            else False
+        )
+        try:
+            cls.phase_confidence_threshold = float(
+                cls._from_env("SPECEDGE_PHASE_CONFIDENCE_THRESHOLD")
+            )
+        except ValueError:
+            cls.phase_confidence_threshold = 0.8
+        try:
+            cls.phase_min_tokens = int(
+                cls._from_env("SPECEDGE_PHASE_MIN_TOKENS")
+            )
+        except ValueError:
+            cls.phase_min_tokens = 4
+
         try:
             cls.proactive_depth_reduction_mode = cls._from_env(
                 "SPECEDGE_PROACTIVE_DEPTH_REDUCTION_MODE"
