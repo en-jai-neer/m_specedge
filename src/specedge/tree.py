@@ -136,6 +136,14 @@ class Tree:
     def reorder_by_sequence(self, seq_mask: torch.Tensor, seq_indices: torch.Tensor):
         new_len = torch.sum(seq_mask).item()
 
+        # Safety: new_len must be >= prefix_len
+        if new_len < self.prefix_len:
+            self._logger.warning(
+                "reorder_by_sequence: new_len %d < prefix_len %d, clamping",
+                new_len, self.prefix_len,
+            )
+            new_len = self.prefix_len
+
         if torch.any(seq_mask[self.prefix_len :]):
             src_indices = seq_indices[seq_indices >= self.prefix_len]
             dest_indices = torch.arange(self.prefix_len, new_len, device=self._device)

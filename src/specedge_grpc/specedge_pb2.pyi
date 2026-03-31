@@ -5,17 +5,7 @@ from typing import ClassVar as _ClassVar, Optional as _Optional
 DESCRIPTOR: _descriptor.FileDescriptor
 
 class ValidateRequest(_message.Message):
-    __slots__ = (
-        "client_idx",
-        "req_idx",
-        "input_ids",
-        "position_ids",
-        "cache_seq_indices",
-        "parent_indices",
-        "attention_mask",
-        "prefill",
-        "prefix",
-    )
+    __slots__ = ("client_idx", "req_idx", "input_ids", "position_ids", "cache_seq_indices", "parent_indices", "attention_mask", "prefill", "prefix", "gap_token_ids")
     CLIENT_IDX_FIELD_NUMBER: _ClassVar[int]
     REQ_IDX_FIELD_NUMBER: _ClassVar[int]
     INPUT_IDS_FIELD_NUMBER: _ClassVar[int]
@@ -25,6 +15,7 @@ class ValidateRequest(_message.Message):
     ATTENTION_MASK_FIELD_NUMBER: _ClassVar[int]
     PREFILL_FIELD_NUMBER: _ClassVar[int]
     PREFIX_FIELD_NUMBER: _ClassVar[int]
+    GAP_TOKEN_IDS_FIELD_NUMBER: _ClassVar[int]
     client_idx: int
     req_idx: int
     input_ids: bytes
@@ -34,18 +25,8 @@ class ValidateRequest(_message.Message):
     attention_mask: bytes
     prefill: bool
     prefix: str
-    def __init__(
-        self,
-        client_idx: _Optional[int] = ...,
-        req_idx: _Optional[int] = ...,
-        input_ids: _Optional[bytes] = ...,
-        position_ids: _Optional[bytes] = ...,
-        cache_seq_indices: _Optional[bytes] = ...,
-        parent_indices: _Optional[bytes] = ...,
-        attention_mask: _Optional[bytes] = ...,
-        prefill: bool = ...,
-        prefix: _Optional[str] = ...,
-    ) -> None: ...
+    gap_token_ids: bytes
+    def __init__(self, client_idx: _Optional[int] = ..., req_idx: _Optional[int] = ..., input_ids: _Optional[bytes] = ..., position_ids: _Optional[bytes] = ..., cache_seq_indices: _Optional[bytes] = ..., parent_indices: _Optional[bytes] = ..., attention_mask: _Optional[bytes] = ..., prefill: bool = ..., prefix: _Optional[str] = ..., gap_token_ids: _Optional[bytes] = ...) -> None: ...
 
 class ValidateResponse(_message.Message):
     __slots__ = ("selection", "prefill")
@@ -53,9 +34,7 @@ class ValidateResponse(_message.Message):
     PREFILL_FIELD_NUMBER: _ClassVar[int]
     selection: bytes
     prefill: int
-    def __init__(
-        self, selection: _Optional[bytes] = ..., prefill: _Optional[int] = ...
-    ) -> None: ...
+    def __init__(self, selection: _Optional[bytes] = ..., prefill: _Optional[int] = ...) -> None: ...
 
 class SyncRequest(_message.Message):
     __slots__ = ()

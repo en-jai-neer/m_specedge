@@ -27,15 +27,17 @@ class GrpcClientController:
         parent_indices: torch.Tensor,
         prefill: bool = False,
         prefix: Optional[str] = None,
+        gap_token_ids: Optional[torch.Tensor] = None,
     ):
-        if prefill and prefix is None:
-            raise ValueError("Prefix must be provided for prefill requests.")
+        if prefill and prefix is None and gap_token_ids is None:
+            raise ValueError("Prefix or gap_token_ids must be provided for prefill requests.")
 
         input_ids_encoded = encode(input_ids)
         position_ids_encoded = encode(position_ids)
         cache_seq_indices_encoded = encode(cache_seq_indices)
         attention_mask_encoded = encode(attention_mask)
         parent_indices_encoded = encode(parent_indices)
+        gap_encoded = encode(gap_token_ids) if gap_token_ids is not None else b""
 
         request = specedge_pb2.ValidateRequest(
             client_idx=client_idx,
@@ -47,6 +49,7 @@ class GrpcClientController:
             attention_mask=attention_mask_encoded,
             prefill=prefill,
             prefix=prefix,
+            gap_token_ids=gap_encoded,
         )
 
         resp = await self._stub.Validate(request)

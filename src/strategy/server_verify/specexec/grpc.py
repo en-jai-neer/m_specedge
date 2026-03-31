@@ -292,7 +292,10 @@ class InferenceController:
 
         kv_prefill_offloading: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         req_indices = list(range(len(dataset)))
-        req_indices = req_indices[config.req_offset :][:: config.sample_req_cnt]
+        if config.dataset.lower() in ("mmlu_pro", "math500", "humaneval", "ifeval"):
+            req_indices = req_indices[config.req_offset : config.req_offset + config.sample_req_cnt]
+        else:
+            req_indices = req_indices[config.req_offset :][:: config.sample_req_cnt]
 
         if not cache_dir.exists():
             cache_dir.mkdir(parents=True, exist_ok=True)
@@ -518,6 +521,9 @@ class InferenceController:
                     cache_seq_indices=cache_seq_indices,
                     attention_mask=attention_mask,
                 )
+
+        # Gap tokens (Phase B KV catch-up) are now included in the main
+        # verify input by the client — no separate prefill needed.
 
         with util.Timing(device=self._device, mode="event") as forward_t:
             logits = self._engine.forward(

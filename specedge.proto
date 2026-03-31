@@ -17,6 +17,7 @@ message ValidateRequest {
     bytes attention_mask = 7;
     bool prefill = 8;
     optional string prefix = 9;
+    bytes gap_token_ids = 10;  // Phase B: token IDs to forward for KV catch-up
 }
 
 message ValidateResponse {
