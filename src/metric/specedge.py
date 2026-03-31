@@ -65,11 +65,18 @@ def load_data(data_folder_path: Path):
             print(f"Error: Error reading file {server_file}: {e}")
             sys.exit(1)
 
-    # Rest of the processing remains the same, operating on the combined raw_data
-    client_df = pl.json_normalize(client_raw_data)
+    # Separate step-level metrics from request summaries
+    step_data = [r for r in client_raw_data if r.get("type") != "request_summary"]
+    summary_data = [r for r in client_raw_data if r.get("type") == "request_summary"]
+
+    if not step_data:
+        print("Error: No step-level data found in client files.")
+        sys.exit(1)
+
+    client_df = pl.json_normalize(step_data)
     server_df = pl.json_normalize(server_raw_data)
 
-    return client_df, server_df
+    return client_df, server_df, summary_data
 
 
 def overall_analysis(server_df: pl.DataFrame, client_df: pl.DataFrame, subset: str):
@@ -266,6 +273,14 @@ def overall_analysis(server_df: pl.DataFrame, client_df: pl.DataFrame, subset: s
             if "target.proactive_depth_reduction" in client_df.columns
             else 0.0,
         },
+        "phase": {
+            "edge_only_ratio": client_df.filter(
+                pl.col("target.phase") == "A"
+            ).select("target.phase").count().item()
+            / client_df.select("target.phase").count().item()
+            if "target.phase" in client_df.columns
+            else 0.0,
+        },
         "tokens": {
             "generated": client_df.select("num_accepted_tokens").sum().item(),
             "accepted": (
@@ -409,6 +424,11 @@ def print_table(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: str):
         "Depth Reduction Ratio",
         f"{metrics['proactive']['depth_reduction_ratio'] * 100:.3f} %",
     )
+    if metrics['phase']['edge_only_ratio'] > 0:
+        overall_table.add_row(
+            "Edge-Only Phase Ratio",
+            f"{metrics['phase']['edge_only_ratio'] * 100:.3f} %",
+        )
     overall_table.add_section()
     overall_table.add_row(
         "Inter token latency",
@@ -521,6 +541,35 @@ def plain_text_print(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: s
     print("\t".join(values))
 
 
+def print_accuracy(summary_data: list, console=None):
+    """Print accuracy metrics from request summary data."""
+    if console is None:
+        console = Console()
+
+    # Filter entries that have accuracy scores
+    scored = [s for s in summary_data if "accuracy" in s]
+    if not scored:
+        return
+
+    correct = sum(1 for s in scored if s["accuracy"]["correct"])
+    total = len(scored)
+    acc = correct / total * 100 if total > 0 else 0.0
+    bench_type = scored[0]["accuracy"].get("type", "unknown")
+
+    # Count edge-only vs specedge phases
+    edge_only = sum(1 for s in summary_data if s.get("switched_to_edge", False))
+
+    table = Table(title="Accuracy")
+    table.add_column("Metric", justify="left")
+    table.add_column("Value", justify="right", min_width=20)
+
+    table.add_row("Benchmark", bench_type)
+    table.add_row("Accuracy", f"{acc:.1f}% ({correct}/{total})")
+    table.add_row("Edge-Only Requests", f"{edge_only}/{len(summary_data)}")
+
+    console.print(table)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("-d", "--data", help="Path to the data folder")
@@ -558,9 +607,13 @@ if __name__ == "__main__":
     if not data_folder_path.is_dir():
         raise ValueError(f"Data path '{data_folder_path}' is not a valid directory")
 
-    client_df, server_df = load_data(data_folder_path)
+    client_df, server_df, summary_data = load_data(data_folder_path)
 
     if args.plain:
         plain_text_print(client_df, server_df, subset)
     else:
         print_table(client_df, server_df, subset)
+
+    # Print accuracy metrics if benchmark data is present
+    if summary_data:
+        print_accuracy(summary_data, console=Console())

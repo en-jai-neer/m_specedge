@@ -95,6 +95,10 @@ def load_graph_model(
     if quantize == "gptq":
         return _load_gptq_model(name, device)
 
+    # bitsandbytes 4-bit path
+    if quantize == "bnb4":
+        return _load_bnb4_model(name, device)
+
     legacy_int8 = dtype == torch.int8 and quantize == "none"
     load_dtype = torch.float16 if (legacy_int8 or quantize != "none") else dtype
 
@@ -184,6 +188,62 @@ def _load_gptq_model(name: str, device: torch.device):
     return custom_model
 
 
+def _load_bnb4_model(name: str, device: torch.device):
+    """
+    Load a model with bitsandbytes 4-bit quantization by:
+    1. Loading model via AutoModelForCausalLM with BitsAndBytesConfig
+    2. Loading specedge custom model from the same base model
+    3. Swapping nn.Linear layers with Linear4bit from the bnb model
+    """
+    import logging
+
+    logger = logging.getLogger()
+
+    from transformers import AutoModelForCausalLM, BitsAndBytesConfig
+
+    # Step 1: Load bnb 4-bit model
+    logger.info("Loading bnb 4-bit model: %s", name)
+    bnb_config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_compute_dtype=torch.float16,
+        bnb_4bit_quant_type="nf4",
+    )
+    bnb_model = AutoModelForCausalLM.from_pretrained(
+        name, quantization_config=bnb_config, device_map=device
+    )
+
+    # Step 2: Load specedge custom model
+    logger.info("Loading base model structure: %s", name)
+    custom_model = Qwen3ForCausalLM.from_pretrained(
+        name, torch_dtype=torch.float16, device_map=device
+    )
+
+    # Step 3: Replace Linear layers with Linear4bit from bnb model
+    replaced = 0
+    bnb_modules = dict(bnb_model.named_modules())
+    for module_name, custom_module in custom_model.named_modules():
+        if module_name in bnb_modules:
+            bnb_module = bnb_modules[module_name]
+            if type(bnb_module).__name__ == "Linear4bit":
+                parts = module_name.rsplit(".", 1)
+                if len(parts) == 2:
+                    parent_name, child_name = parts
+                    parent = custom_model.get_submodule(parent_name)
+                else:
+                    parent = custom_model
+                    child_name = parts[0]
+                setattr(parent, child_name, bnb_module)
+                replaced += 1
+
+    logger.info("Replaced %d layers with Linear4bit", replaced)
+
+    del bnb_model
+    torch.cuda.empty_cache()
+
+    custom_model.eval()
+    return custom_model
+
+
 
 def load_tokenizer(name: str):
     tokenizer = AutoTokenizer.from_pretrained(name, legacy=False)
@@ -222,12 +282,191 @@ def load_dataset(
                         questions.append(conv)
             return questions
 
+        # Benchmark datasets (MMLU-Pro, MATH-500, HumanEval, IFEval)
+        if name.lower() in ("mmlu_pro", "math500", "humaneval", "ifeval"):
+            return _load_benchmark_dataset(name.lower(), model_name, reasoning)
+
         file_path = f"data/{dataset_name}.json"
         with open(file_path, "r") as f:
             dataset = json.load(f)
         return [x[1] for x in dataset]
     except FileNotFoundError as e:
         raise FileNotFoundError(f"Missing `data/{dataset_name}.json` file.") from e
+
+
+def _load_benchmark_dataset(
+    name: str, model_name: str | None = None, reasoning: bool | None = False
+):
+    """Load benchmark datasets for accuracy evaluation.
+
+    Returns list of formatted prompts (str).
+    Ground truth answers are stored in module-level BENCHMARK_ANSWERS dict
+    keyed by (dataset_name, index) for accuracy scoring.
+    """
+    import re as _re
+    from datasets import load_dataset as hf_load_dataset
+
+    _tokenizer = load_tokenizer(model_name) if model_name else None
+    questions = []
+    choices = "ABCDEFGHIJ"
+
+    global BENCHMARK_ANSWERS
+    BENCHMARK_ANSWERS = {}
+
+    if name == "mmlu_pro":
+        ds = hf_load_dataset("TIGER-Lab/MMLU-Pro", split="test")
+        for i, item in enumerate(ds):
+            option_text = "\n".join(
+                f"{choices[j]}. {opt}" for j, opt in enumerate(item["options"])
+            )
+            prompt = (
+                f"Answer the following multiple choice question. "
+                f"Reply with ONLY the letter of the correct answer.\n\n"
+                f"Question: {item['question']}\n{option_text}\n\nAnswer: /no_think"
+            )
+            questions.append(_format_prompt(prompt, _tokenizer, reasoning))
+            BENCHMARK_ANSWERS[i] = {
+                "type": "mmlu_pro",
+                "answer": item["answer"],
+            }
+
+    elif name == "math500":
+        try:
+            ds = hf_load_dataset("ricdomolm/MATH-500", split="test")
+        except Exception:
+            ds = hf_load_dataset("hendrycks/competition_math", split="test")
+        for i, item in enumerate(ds):
+            problem = item.get("problem", item.get("question", ""))
+            solution = item.get("answer", item.get("solution", ""))
+            boxed_match = _re.search(r"\\boxed\{([^}]+)\}", str(solution))
+            ground_truth = boxed_match.group(1) if boxed_match else str(solution).strip()
+            prompt = (
+                f"Solve the following math problem. "
+                f"Give your final answer after 'Answer:'.\n\n"
+                f"Problem: {problem}\n\nAnswer: /no_think"
+            )
+            questions.append(_format_prompt(prompt, _tokenizer, reasoning))
+            BENCHMARK_ANSWERS[i] = {
+                "type": "math500",
+                "answer": ground_truth,
+            }
+
+    elif name == "humaneval":
+        ds = hf_load_dataset("openai/openai_humaneval", split="test")
+        for i, item in enumerate(ds):
+            prompt = (
+                f"Complete the following Python function. "
+                f"Return ONLY the function body, no explanation.\n\n"
+                f"{item['prompt']} /no_think"
+            )
+            questions.append(_format_prompt(prompt, _tokenizer, reasoning))
+            BENCHMARK_ANSWERS[i] = {
+                "type": "humaneval",
+                "prompt": item["prompt"],
+                "test": item["test"],
+                "entry_point": item["entry_point"],
+            }
+
+    elif name == "ifeval":
+        ds = hf_load_dataset("google/IFEval", split="train")
+        for i, item in enumerate(ds):
+            prompt = item["prompt"] + " /no_think"
+            questions.append(_format_prompt(prompt, _tokenizer, reasoning))
+            BENCHMARK_ANSWERS[i] = {
+                "type": "ifeval",
+                "instruction_ids": item.get("instruction_id_list", []),
+            }
+
+    return questions
+
+
+# Module-level storage for benchmark ground truth
+BENCHMARK_ANSWERS = {}
+
+
+def score_benchmark_answer(req_idx: int, response: str) -> dict | None:
+    """Score a generated response against ground truth.
+
+    Returns dict with {correct: bool, type: str} or None if no ground truth.
+    """
+    import re as _re
+
+    gt = BENCHMARK_ANSWERS.get(req_idx)
+    if gt is None:
+        return None
+
+    # Strip thinking tags if present
+    if "</think>" in response:
+        response = response.split("</think>")[-1].strip()
+
+    if gt["type"] == "mmlu_pro":
+        resp = response.strip().upper()
+        pred = None
+        for pattern in [
+            r'ANSWER IS\s*\(?([A-J])\)?',
+            r'ANSWER:\s*\(?([A-J])\)?',
+            r'\(([A-J])\)',
+            r'^([A-J])[\.\\s,]',
+            r'^([A-J])$',
+        ]:
+            m = _re.search(pattern, resp)
+            if m:
+                pred = m.group(1)
+                break
+        if pred is None:
+            pred = resp[:1] if resp else ""
+        return {"correct": pred == gt["answer"], "type": "mmlu_pro",
+                "pred": pred, "answer": gt["answer"]}
+
+    elif gt["type"] == "math500":
+        pred = response.strip().split("\n")[0].strip()
+        numbers = _re.findall(r"-?\d+\.?\d*", pred)
+        pred_num = numbers[-1] if numbers else pred
+        gt_numbers = _re.findall(r"-?\d+\.?\d*", gt["answer"])
+        gt_num = gt_numbers[-1] if gt_numbers else gt["answer"]
+        return {"correct": pred_num == gt_num or pred.strip() == gt["answer"].strip(),
+                "type": "math500", "pred": pred_num, "answer": gt_num}
+
+    elif gt["type"] == "humaneval":
+        full_code = gt["prompt"] + response + "\n" + gt["test"]
+        full_code += f"\ncheck({gt['entry_point']})"
+        try:
+            exec(full_code, {})  # noqa: S102
+            return {"correct": True, "type": "humaneval"}
+        except Exception:
+            return {"correct": False, "type": "humaneval"}
+
+    elif gt["type"] == "ifeval":
+        passed = True
+        for inst_id in gt["instruction_ids"]:
+            inst = str(inst_id).lower()
+            if "lowercase" in inst and response != response.lower():
+                passed = False
+            elif "uppercase" in inst and response != response.upper():
+                passed = False
+            elif "bullet" in inst and "•" not in response and "- " not in response and "* " not in response:
+                passed = False
+            elif "json" in inst:
+                try:
+                    json.loads(response)
+                except (json.JSONDecodeError, ValueError):
+                    if "{" not in response:
+                        passed = False
+        return {"correct": passed, "type": "ifeval"}
+
+    return None
+
+
+def _format_prompt(prompt: str, tokenizer=None, reasoning=False):
+    """Format prompt with chat template if tokenizer available."""
+    if tokenizer is not None:
+        messages = [{"role": "user", "content": prompt}]
+        return tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+    return prompt
 
 
 def invert_mask(mask: torch.Tensor):

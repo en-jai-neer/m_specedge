@@ -31,7 +31,7 @@ async def main():
         max_n_beams=config.max_n_beams,
     )
 
-    use_cuda_graph = config.dtype != torch.int8 and config.quantize in ("none", "gptq")
+    use_cuda_graph = config.dtype != torch.int8 and config.quantize in ("none", "gptq", "bnb4")
     logger.info("Initializing engine (CUDA graph: %s)", use_cuda_graph)
     engine = GraphEngine(
         model=draft_model,
@@ -53,10 +53,13 @@ async def main():
     )
 
     req_indices = list(range(len(dataset)))
-    req_indices = req_indices[config.req_offset : max_req_num][:: config.sample_req_cnt]
-
-    random.seed(config.client_idx)
-    random.shuffle(req_indices)
+    if config.dataset.lower() in ("mmlu_pro", "math500", "humaneval", "ifeval"):
+        # Benchmark datasets: take first sample_req_cnt items from offset
+        req_indices = req_indices[config.req_offset : config.req_offset + config.sample_req_cnt]
+    else:
+        req_indices = req_indices[config.req_offset : max_req_num][:: config.sample_req_cnt]
+        random.seed(config.client_idx)
+        random.shuffle(req_indices)
 
     with grpc.insecure_channel(config.host) as channel:
         stub = specedge_pb2_grpc.SpecEdgeServiceStub(channel)
