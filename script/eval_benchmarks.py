@@ -120,6 +120,52 @@ def eval_mmlu_pro(model, tokenizer, n_samples=200):
     return {"benchmark": "MMLU-Pro", "correct": correct, "total": total, "accuracy": acc, "per_question": per_question}
 
 
+def _extract_boxed(text):
+    """Extract content from last \\boxed{...}, handling nested braces."""
+    # Find all \boxed{ positions
+    positions = [m.start() for m in re.finditer(r'\\?boxed\{', text)]
+    if not positions:
+        return None
+    # Take the last one
+    start = positions[-1]
+    brace_start = text.index('{', start)
+    depth = 0
+    for i in range(brace_start, len(text)):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return text[brace_start + 1:i].strip()
+    return None
+
+
+def _normalize_math(s):
+    """Normalize math answer for comparison."""
+    if s is None:
+        return ""
+    s = s.strip()
+    # Remove spaces, dollar signs
+    s = s.replace(" ", "").replace("$", "")
+    # Normalize common LaTeX
+    s = s.replace("\\left", "").replace("\\right", "")
+    s = s.replace("\\,", "").replace("\\;", "")
+    # Try to evaluate simple fractions: \frac{a}{b} -> a/b
+    frac_match = re.match(r"^\\frac\{([^}]+)\}\{([^}]+)\}$", s)
+    if frac_match:
+        try:
+            num = float(frac_match.group(1))
+            den = float(frac_match.group(2))
+            return str(num / den)
+        except (ValueError, ZeroDivisionError):
+            pass
+    # Try numeric comparison
+    try:
+        return str(float(s))
+    except ValueError:
+        return s
+
+
 # ============================================================
 # Benchmark 2: MATH-500
 # ============================================================
@@ -144,32 +190,28 @@ def eval_math500(model, tokenizer, n_samples=200):
         problem = item.get("problem", item.get("question", ""))
         solution = item.get("answer", item.get("solution", ""))
 
-        # Extract boxed answer from solution if present
-        boxed_match = re.search(r"\\boxed\{([^}]+)\}", str(solution))
-        ground_truth = boxed_match.group(1) if boxed_match else str(solution).strip()
+        # Extract ground truth (handle nested braces for \frac etc.)
+        ground_truth = _extract_boxed(str(solution)) or str(solution).strip()
 
         prompt = (
             f"Solve the following math problem. "
-            f"Give your final answer after 'Answer:'.\n\n"
-            f"Problem: {problem}\n\nAnswer:"
+            f"Put your final answer in \\boxed{{}}.\n\n"
+            f"Problem: {problem}\n\nSolution:"
         )
 
-        response = generate(model, tokenizer, prompt, max_new_tokens=256)
+        response = generate(model, tokenizer, prompt, max_new_tokens=512)
 
-        # Extract answer from response
-        pred = response.strip().split("\n")[0].strip()
-        # Try to find numeric answer
-        numbers = re.findall(r"-?\d+\.?\d*", pred)
-        pred_num = numbers[-1] if numbers else pred
+        # Extract answer from response (boxed first, then last number)
+        pred = _extract_boxed(response)
+        if pred is None:
+            numbers = re.findall(r"-?\d+\.?\d*", response)
+            pred = numbers[-1] if numbers else response.strip()
 
-        gt_numbers = re.findall(r"-?\d+\.?\d*", ground_truth)
-        gt_num = gt_numbers[-1] if gt_numbers else ground_truth
-
-        is_correct = pred_num == gt_num or pred.strip() == ground_truth.strip()
+        is_correct = _normalize_math(pred) == _normalize_math(ground_truth)
         if is_correct:
             correct += 1
         total += 1
-        per_question.append({"idx": i, "pred": pred_num, "answer": gt_num, "correct": is_correct})
+        per_question.append({"idx": i, "pred": pred or "", "answer": ground_truth, "correct": is_correct})
 
         if (i + 1) % 50 == 0:
             print(f"  [{i+1}/{n_samples}] Accuracy: {correct/total*100:.1f}%")
@@ -211,14 +253,17 @@ def eval_gsm8k(model, tokenizer, n_samples=200):
 
         response = generate(model, tokenizer, prompt, max_new_tokens=512)
 
-        # Extract answer after ####
-        pred_match = re.search(r"####\s*(.+)", response)
-        if pred_match:
-            pred = pred_match.group(1).strip().replace(",", "")
+        # Extract answer: #### with number first (most reliable), then boxed, then last number
+        hash_matches = re.findall(r"(?:^|\n)####\s*(-?[\d,]+\.?\d*)", response)
+        if hash_matches:
+            pred = hash_matches[-1].strip().replace(",", "")
         else:
-            # Fallback: last number in response
-            numbers = re.findall(r"-?[\d,]+\.?\d*", response)
-            pred = numbers[-1].replace(",", "") if numbers else response.strip()
+            boxed = re.findall(r"boxed\{([^}]+)\}", response)
+            if boxed:
+                pred = boxed[-1].strip().replace(",", "")
+            else:
+                numbers = re.findall(r"-?[\d,]+\.?\d*", response)
+                pred = numbers[-1].replace(",", "") if numbers else response.strip()
 
         is_correct = pred == ground_truth
         if is_correct:

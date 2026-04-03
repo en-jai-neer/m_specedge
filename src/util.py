@@ -282,8 +282,8 @@ def load_dataset(
                         questions.append(conv)
             return questions
 
-        # Benchmark datasets (MMLU-Pro, MATH-500, HumanEval, IFEval)
-        if name.lower() in ("mmlu_pro", "math500", "humaneval", "ifeval"):
+        # Benchmark datasets
+        if name.lower() in ("mmlu_pro", "math500", "gsm8k", "humaneval", "ifeval"):
             return _load_benchmark_dataset(name.lower(), model_name, reasoning)
 
         file_path = f"data/{dataset_name}.json"
@@ -338,16 +338,33 @@ def _load_benchmark_dataset(
         for i, item in enumerate(ds):
             problem = item.get("problem", item.get("question", ""))
             solution = item.get("answer", item.get("solution", ""))
-            boxed_match = _re.search(r"\\boxed\{([^}]+)\}", str(solution))
-            ground_truth = boxed_match.group(1) if boxed_match else str(solution).strip()
+            # Extract ground truth with nested brace support
+            ground_truth = _extract_boxed_nested(str(solution)) or str(solution).strip()
             prompt = (
                 f"Solve the following math problem. "
-                f"Give your final answer after 'Answer:'.\n\n"
-                f"Problem: {problem}\n\nAnswer: /no_think"
+                f"Put your final answer in \\boxed{{}}.\n\n"
+                f"Problem: {problem}\n\nSolution: /no_think"
             )
             questions.append(_format_prompt(prompt, _tokenizer, reasoning))
             BENCHMARK_ANSWERS[i] = {
                 "type": "math500",
+                "answer": ground_truth,
+            }
+
+    elif name == "gsm8k":
+        ds = hf_load_dataset("openai/gsm8k", "main", split="test")
+        for i, item in enumerate(ds):
+            answer_text = item["answer"]
+            gt_match = _re.search(r"####\s*(.+)", answer_text)
+            ground_truth = gt_match.group(1).strip().replace(",", "") if gt_match else answer_text.strip()
+            prompt = (
+                f"Solve the following math problem step by step. "
+                f"Give your final numeric answer after '####'.\n\n"
+                f"Question: {item['question']}\n\nAnswer: /no_think"
+            )
+            questions.append(_format_prompt(prompt, _tokenizer, reasoning))
+            BENCHMARK_ANSWERS[i] = {
+                "type": "gsm8k",
                 "answer": ground_truth,
             }
 
@@ -419,13 +436,32 @@ def score_benchmark_answer(req_idx: int, response: str) -> dict | None:
                 "pred": pred, "answer": gt["answer"]}
 
     elif gt["type"] == "math500":
-        pred = response.strip().split("\n")[0].strip()
-        numbers = _re.findall(r"-?\d+\.?\d*", pred)
-        pred_num = numbers[-1] if numbers else pred
-        gt_numbers = _re.findall(r"-?\d+\.?\d*", gt["answer"])
-        gt_num = gt_numbers[-1] if gt_numbers else gt["answer"]
-        return {"correct": pred_num == gt_num or pred.strip() == gt["answer"].strip(),
-                "type": "math500", "pred": pred_num, "answer": gt_num}
+        # Extract from boxed first, then "Answer:" line, then last number
+        pred = _extract_boxed_nested(response)
+        if pred is None:
+            ans_match = _re.search(r"[Aa]nswer:\s*(.+)", response)
+            if ans_match:
+                pred = ans_match.group(1).strip()
+            else:
+                numbers = _re.findall(r"-?\d+\.?\d*", response)
+                pred = numbers[-1] if numbers else response.strip()
+        return {"correct": _normalize_math_answer(pred) == _normalize_math_answer(gt["answer"]),
+                "type": "math500", "pred": pred or "", "answer": gt["answer"]}
+
+    elif gt["type"] == "gsm8k":
+        # Extract answer: #### on its own line first (most reliable), then boxed, then last number
+        hash_matches = _re.findall(r"(?:^|\n)####\s*(-?[\d,]+\.?\d*)", response)
+        if hash_matches:
+            pred = hash_matches[-1].strip().replace(",", "")
+        else:
+            boxed = _re.findall(r"boxed\{([^}]+)\}", response)
+            if boxed:
+                pred = boxed[-1].strip().replace(",", "")
+            else:
+                numbers = _re.findall(r"-?[\d,]+\.?\d*", response)
+                pred = numbers[-1].replace(",", "") if numbers else response.strip()
+        return {"correct": pred == gt["answer"], "type": "gsm8k",
+                "pred": pred, "answer": gt["answer"]}
 
     elif gt["type"] == "humaneval":
         full_code = gt["prompt"] + response + "\n" + gt["test"]
@@ -457,6 +493,45 @@ def score_benchmark_answer(req_idx: int, response: str) -> dict | None:
     return None
 
 
+def _extract_boxed_nested(text):
+    """Extract content from last \\boxed{...}, handling nested braces."""
+    import re as _re
+    positions = [m.start() for m in _re.finditer(r'\\?boxed\{', text)]
+    if not positions:
+        return None
+    start = positions[-1]
+    brace_start = text.index('{', start)
+    depth = 0
+    for i in range(brace_start, len(text)):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return text[brace_start + 1:i].strip()
+    return None
+
+
+def _normalize_math_answer(s):
+    """Normalize math answer for comparison."""
+    import re as _re
+    if s is None:
+        return ""
+    s = s.strip().replace(" ", "").replace("$", "")
+    s = s.replace("\\left", "").replace("\\right", "")
+    s = s.replace("\\,", "").replace("\\;", "")
+    frac_match = _re.match(r"^\\?frac\{([^}]+)\}\{([^}]+)\}$", s)
+    if frac_match:
+        try:
+            return str(float(frac_match.group(1)) / float(frac_match.group(2)))
+        except (ValueError, ZeroDivisionError):
+            pass
+    try:
+        return str(float(s))
+    except ValueError:
+        return s
+
+
 def _format_prompt(prompt: str, tokenizer=None, reasoning=False):
     """Format prompt with chat template if tokenizer available."""
     if tokenizer is not None:
@@ -464,6 +539,7 @@ def _format_prompt(prompt: str, tokenizer=None, reasoning=False):
         return tokenizer.apply_chat_template(
             messages,
             tokenize=False,
+            enable_thinking=reasoning,
             add_generation_prompt=True,
         )
     return prompt

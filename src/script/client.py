@@ -53,7 +53,7 @@ async def main():
     )
 
     req_indices = list(range(len(dataset)))
-    if config.dataset.lower() in ("mmlu_pro", "math500", "humaneval", "ifeval"):
+    if config.dataset.lower() in ("mmlu_pro", "math500", "gsm8k", "humaneval", "ifeval"):
         # Benchmark datasets: take first sample_req_cnt items from offset
         req_indices = req_indices[config.req_offset : config.req_offset + config.sample_req_cnt]
     else:

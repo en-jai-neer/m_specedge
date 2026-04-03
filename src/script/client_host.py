@@ -140,8 +140,11 @@ def main(config_file: str):
             for key, value in env_vars.items():
                 cmd += f'export {key}="{value}" && '
 
-            if "rudi" in socket.gethostname():                                                                                                                                                                 
-                cmd += "bash ./script_jetson/client.sh"  
+            hostname = socket.gethostname()
+            if "rudi" in hostname:
+                cmd += "bash ./script_jetson/client.sh"
+            elif "kingpin" in hostname:
+                cmd += "bash ./script_kingpin/client.sh"
             else:
                 cmd += "bash ./script/client.sh"
 

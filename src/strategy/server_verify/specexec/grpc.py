@@ -292,7 +292,7 @@ class InferenceController:
 
         kv_prefill_offloading: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         req_indices = list(range(len(dataset)))
-        if config.dataset.lower() in ("mmlu_pro", "math500", "humaneval", "ifeval"):
+        if config.dataset.lower() in ("mmlu_pro", "math500", "gsm8k", "humaneval", "ifeval"):
             req_indices = req_indices[config.req_offset : config.req_offset + config.sample_req_cnt]
         else:
             req_indices = req_indices[config.req_offset :][:: config.sample_req_cnt]
