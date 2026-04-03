@@ -202,8 +202,8 @@ class GraphEngine:
 
             return replay
 
-    def gather(self, src_indices: torch.Tensor, dest_indices: torch.Tensor):
-        self._past_key_values.gather(0, src_indices, dest_indices)
+    def gather(self, src_indices: torch.Tensor, dest_indices: torch.Tensor, zero_tail: bool = True):
+        self._past_key_values.gather(0, src_indices, dest_indices, zero_tail=zero_tail)
 
     def reset(self):
         self._past_key_values.clear()

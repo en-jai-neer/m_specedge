@@ -225,8 +225,9 @@ class ResultHandler(logging.Handler):
             log_entry.update(getattr(record, RESULT_DATA_PREFIX))
 
         try:
-            json.dump(log_entry, self.file)
-            self.file.write("\n")
+            line = json.dumps(log_entry) + "\n"
+            self.file.write(line)
+            self.file.flush()
         except Exception:
             self.handleError(record)
 

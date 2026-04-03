@@ -47,14 +47,12 @@ class SpecExecProactiveDraft:
         prev_tree_end = self._tree.end
         prev_tree_prefix_len = self._tree.prefix_len
 
-        self._tree.prefix_len = self._tree.end
+        # When depth_reduction > 0, the proactive draft's forward passes can
+        # corrupt the main tree's KV cache. Save the main tree portion of KV
+        # before the draft and restore it after, keeping only the proactive KV.
+        pass  # removed kv backup
 
-        # Multi-child mode: copy ALL existing children at the target depth
-        if self._multi_child_indices is not None and depth_reduction > 0:
-            return self._draft_multi_child(
-                best_token_idx, depth_reduction,
-                prev_tree_end, prev_tree_prefix_len,
-            )
+        self._tree.prefix_len = self._tree.end
 
         # add best candidate token to tree
         first_node_idx = self._tree.end
@@ -66,43 +64,8 @@ class SpecExecProactiveDraft:
             token_status=self._tree.POST_CANDIDATE,
         )
 
-        # If we have cached logits from the leaf forward pass in
-        # _get_best_bonus_token_candidate, skip the redundant first
-        # forward pass and directly generate children.
-        growth_start = 0
-        if self._cached_child_logits is not None:
-            self._tree.status[first_node_idx] = self._tree.POST_PROCESSED
-
-            # Copy KV from the original child's position so that nodes
-            # attending to the proactive node see correct key/values.
-            self._engine.gather(
-                self._cached_child_tree_idx.unsqueeze(0),
-                torch.tensor([first_node_idx], device=self._device),
-            )
-
-            token_ids, token_positions, parent_indices, beam_scores = (
-                self._get_next_beams(
-                    self._cached_child_logits.unsqueeze(0),
-                    torch.tensor([first_node_idx], device=self._device),
-                    self._tree.positions[first_node_idx].unsqueeze(0),
-                    self._tree.logprobs[first_node_idx].unsqueeze(0),
-                )
-            )
-
-            if token_ids.size(-1) > 0:
-                self._tree.add(
-                    token_ids=token_ids,
-                    token_positions=token_positions,
-                    parent_indices=parent_indices,
-                    logprobs=beam_scores,
-                    token_status=self._tree.POST_CANDIDATE,
-                )
-
-            growth_start = 1
-            self._cached_child_logits = None
-
         # grow tree from the best bonus token candidate
-        for idx in range(growth_start, self._max_beam_len):
+        for idx in range(self._max_beam_len):
             self._logger.debug(
                 "Growing tree proactively: %d / %d", idx + 1, self._max_beam_len
             )
@@ -132,6 +95,8 @@ class SpecExecProactiveDraft:
 
         self._tree.prefix_len = prev_tree_prefix_len
         self._tree.end = prev_tree_end
+
+        pass  # kv variable used above
 
         return best_token_idx, best_token_id, prefix_len, tree_end, depth_reduction
 

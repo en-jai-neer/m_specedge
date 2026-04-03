@@ -752,8 +752,6 @@ class SpecExecClient:
             if proactive_match:
                 self._proactive_draft = True
                 if proactive_depth_reduction > 0:
-                    # Truncate accepted path: remove the last depth_reduction
-                    # fresh tokens that overlap with the proactive tree
                     proactive_seq_mask = best_seq_mask.clone()
                     for i in range(proactive_depth_reduction):
                         proactive_seq_mask[fresh_token_indices[-(i + 1)]] = False
@@ -765,10 +763,6 @@ class SpecExecClient:
                     proactive_tree_end,  # type: ignore
                 )
                 if proactive_depth_reduction > 0:
-                    # Depth-reduced proactive doesn't include the bonus token
-                    # (unlike depth_reduction=0 where the bonus IS the first
-                    # proactive node). Add it as an extra candidate so the
-                    # next step's tree has the server's best prediction.
                     self._tree.add(
                         token_ids=extra_token_id,
                         token_positions=self._tree.positions[
@@ -794,9 +788,15 @@ class SpecExecClient:
                 self._tree.prefix_len = self._tree.end
                 self._tree.status[: self._tree.prefix_len - 1] = self._tree.PROMPT
 
-            fresh_token_ids = torch.cat(
-                [fresh_token_ids, extra_token_id], dim=-1
-            ).unsqueeze(0)
+            # For depth-reduced proactive: extra_token is added as a tree
+            # candidate (not prefix), so don't include it in prefix_tokens.
+            # It will be accepted in the NEXT step's verification.
+            if proactive_match and proactive_depth_reduction > 0:
+                fresh_token_ids = fresh_token_ids.unsqueeze(0)
+            else:
+                fresh_token_ids = torch.cat(
+                    [fresh_token_ids, extra_token_id], dim=-1
+                ).unsqueeze(0)
 
         # Update confidence for phase switching decision.
         # Use the logprobs from _grow_tree's last processed candidates
@@ -940,9 +940,7 @@ class SpecExecClient:
             ..., self._tree.prefix_len : self._tree.end, : self._tree.prefix_len
         ] = 1.0
 
-        # Gather KV cache for both accepted prefix and proactive tree.
-        # seq_indices (computed above) has ALL accepted path positions,
-        # not just ones within the new prefix range.
+        # Gather KV cache via temporary buffer to fully avoid overlap corruption.
         accepted_dst = torch.arange(
             seq_indices.size(-1), device=self._device
         )
@@ -955,7 +953,19 @@ class SpecExecClient:
             device=self._device,
         )
 
-        self._engine.gather(
-            torch.cat([seq_indices, proactive_src]),
-            torch.cat([accepted_dst, proactive_dst]),
-        )
+        all_src = torch.cat([seq_indices, proactive_src])
+        all_dst = torch.cat([accepted_dst, proactive_dst])
+
+        # Snapshot all needed KV before any writes
+        kv = self._engine._past_key_values
+        k_snap = kv.k_cache[:, 0, :, all_src, :].clone()
+        v_snap = kv.v_cache[:, 0, :, all_src, :].clone()
+
+        # Clear and write back
+        max_dst = all_dst.max().item() + 1
+        kv.k_cache[:, 0, :, :max_dst, :].zero_()
+        kv.v_cache[:, 0, :, :max_dst, :].zero_()
+        kv.k_cache[:, 0, :, all_dst, :] = k_snap
+        kv.v_cache[:, 0, :, all_dst, :] = v_snap
+        kv.k_cache[:, 0, :, max_dst:, :].zero_()
+        kv.v_cache[:, 0, :, max_dst:, :].zero_()

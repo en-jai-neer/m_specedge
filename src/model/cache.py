@@ -66,10 +66,11 @@ class KVCache:
         )
 
     def gather(
-        self, batch_idx: int, src_indices: torch.Tensor, dest_indices: torch.Tensor
+        self, batch_idx: int, src_indices: torch.Tensor, dest_indices: torch.Tensor,
+        zero_tail: bool = True,
     ):
         """
-        Remove the key-value pairs that are not used in the current batch.
+        Reorder KV cache entries from src to dest positions.
         """
         src_indices = src_indices.to(self.device)
         dest_indices = dest_indices.to(self.device)
@@ -77,12 +78,13 @@ class KVCache:
         if src_indices.dtype == torch.bool:
             src_indices = torch.where(src_indices)[0]
 
-        self.k_cache[:, batch_idx, :, dest_indices, :] = self.k_cache[
-            :, batch_idx, :, src_indices, :
-        ]
-        self.v_cache[:, batch_idx, :, dest_indices, :] = self.v_cache[
-            :, batch_idx, :, src_indices, :
-        ]
+        k_tmp = self.k_cache[:, batch_idx, :, src_indices, :].clone()
+        v_tmp = self.v_cache[:, batch_idx, :, src_indices, :].clone()
+        self.k_cache[:, batch_idx, :, dest_indices, :] = k_tmp
+        self.v_cache[:, batch_idx, :, dest_indices, :] = v_tmp
+
+        if not zero_tail:
+            return
 
         self.k_cache[:, batch_idx, :, dest_indices.max() + 1 :, :].zero_()
         self.v_cache[:, batch_idx, :, dest_indices.max() + 1 :, :].zero_()
