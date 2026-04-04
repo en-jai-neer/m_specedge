@@ -359,6 +359,20 @@ class SpecExecClient:
                 self._logger.debug("Max budget reached. early stopping")
                 break
 
+            # Early exit: stop growing if best candidate confidence is low
+            if (
+                self._proactive_client is not None
+                and self._proactive_client._confidence_threshold is not None
+                and cnt > 0  # always build at least 2 depths
+                and beam_logprobs.max().item() < self._proactive_client._confidence_threshold
+            ):
+                self._logger.info(
+                    "Early exit at depth %d/%d: confidence %.3f < threshold %.3f",
+                    cnt + 1, max_beam_len, beam_logprobs.max().item(),
+                    self._proactive_client._confidence_threshold,
+                )
+                break
+
             self._tree.add(
                 token_ids=next_beam_ids,
                 token_positions=next_beam_positions,

@@ -525,14 +525,28 @@ class InferenceController:
         # Gap tokens (Phase B KV catch-up) are now included in the main
         # verify input by the client — no separate prefill needed.
 
+        # Use actual tree size — engine.forward selects the best CUDA graph
+        max_actual = max(actual_n_beams_per_batch)
         with util.Timing(device=self._device, mode="event") as forward_t:
             logits = self._engine.forward(
-                input_ids=self._input_ids,
-                position_ids=self._position_ids,
-                cache_batch_indices=self._cache_batch_indices.flatten(),
-                cache_seq_indices=self._cache_seq_indices.flatten(),
-                attention_mask=self._attention_mask,
+                input_ids=self._input_ids[:, :max_actual],
+                position_ids=self._position_ids[:, :max_actual],
+                cache_batch_indices=self._cache_batch_indices.view(
+                    self._batch_size, -1
+                )[:, :max_actual].flatten(),
+                cache_seq_indices=self._cache_seq_indices.view(
+                    self._batch_size, -1
+                )[:, :max_actual].flatten(),
+                attention_mask=self._attention_mask[:, :, :max_actual, :],
             )
+
+        # Pad logits back for selection/reorder compatibility
+        if max_actual < self._max_n_beams:
+            pad_logits = torch.zeros(
+                (logits.shape[0], self._max_n_beams - max_actual, logits.shape[2]),
+                dtype=logits.dtype, device=logits.device,
+            )
+            logits = torch.cat([logits, pad_logits], dim=1)
 
         selection = util.sampler_from_logits(logits, temperature=self._temperature)
         for batch_idx, client_idx in enumerate(self._client_indices):

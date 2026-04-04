@@ -100,12 +100,23 @@ class KVCache:
         """
         Update the cache with the given key and value tensors.
         """
-        self.k_cache[layer_idx, cache_batch_indices, :, cache_seq_indices, :] = k_cache[
-            cache_batch_indices, :, self.seq_indices, :
-        ]
-        self.v_cache[layer_idx, cache_batch_indices, :, cache_seq_indices, :] = v_cache[
-            cache_batch_indices, :, self.seq_indices, :
-        ]
+        num_beams = cache_seq_indices.shape[0] // self.batch_size
+        if self.batch_size == 1:
+            # Avoid seq_indices — use direct slice for CUDA graph compatibility
+            # with variable beam sizes
+            self.k_cache[layer_idx, 0, :, cache_seq_indices, :] = k_cache[
+                0, :, :num_beams, :
+            ]
+            self.v_cache[layer_idx, 0, :, cache_seq_indices, :] = v_cache[
+                0, :, :num_beams, :
+            ]
+        else:
+            self.k_cache[layer_idx, cache_batch_indices, :, cache_seq_indices, :] = k_cache[
+                cache_batch_indices, :, self.seq_indices, :
+            ]
+            self.v_cache[layer_idx, cache_batch_indices, :, cache_seq_indices, :] = v_cache[
+                cache_batch_indices, :, self.seq_indices, :
+            ]
 
         return self.k_cache[layer_idx], self.v_cache[layer_idx]
 

@@ -260,18 +260,38 @@ class BatchGraphEngine:
         batch_size, num_beams = input_ids.shape
         attention_mask = util.invert_mask(attention_mask)
 
-        if self._use_cuda_graphs and (
-            _replay := self._replays.get(batch_size, {}).get(num_beams)
-        ):
-            return _replay(
+        # Find smallest captured graph >= num_beams
+        _replay = None
+        _graph_beams = num_beams
+        if self._use_cuda_graphs and batch_size in self._replays:
+            graphs = self._replays[batch_size]
+            _replay = graphs.get(num_beams)
+            if _replay is None:
+                for size in sorted(graphs.keys()):
+                    if size >= num_beams:
+                        _replay = graphs[size]
+                        _graph_beams = size
+                        break
+
+        if _replay is not None:
+            # Pad input if needed
+            if _graph_beams > num_beams:
+                pad = _graph_beams - num_beams
+                input_ids = torch.nn.functional.pad(input_ids, (0, pad))
+                position_ids = torch.nn.functional.pad(position_ids, (0, pad))
+                cache_batch_indices = torch.nn.functional.pad(cache_batch_indices, (0, pad * batch_size))
+                cache_seq_indices = torch.nn.functional.pad(cache_seq_indices, (0, pad * batch_size))
+                attention_mask = torch.nn.functional.pad(attention_mask, (0, 0, 0, pad))
+
+            result = _replay(
                 input_ids=input_ids,
                 position_ids=position_ids,
                 cache_batch_indices=cache_batch_indices,
                 cache_seq_indices=cache_seq_indices,
                 attention_mask=attention_mask,
             )
+            return result[:, :num_beams, :] if _graph_beams > num_beams else result
         else:
-            self._logger.debug("Falling back to non-graph execution")
             return self._model.forward(
                 input_ids=input_ids,
                 position_ids=position_ids,
@@ -282,13 +302,23 @@ class BatchGraphEngine:
             )[0]
 
     def _capture_graphs(self, capture_only: bool = False):
-        self._logger.debug("Capturing graph")
+        self._logger.debug("Capturing graphs for multiple beam sizes")
 
         self._replays[self.max_batch_size] = {}
-        self._replays[self.max_batch_size][self._max_n_beams] = self._capture_graph(
-            self.max_batch_size, self._max_n_beams
-        )
-        self._past_key_values.clear()
+
+        beam_sizes = set()
+        n = self._max_n_beams
+        while n >= 4:
+            beam_sizes.add(n)
+            n = (n + 1) // 2
+        beam_sizes.add(self._max_n_beams)
+
+        for num_beams in sorted(beam_sizes):
+            self._logger.info("Capturing graph for beam_size=%d", num_beams)
+            self._replays[self.max_batch_size][num_beams] = self._capture_graph(
+                self.max_batch_size, num_beams
+            )
+            self._past_key_values.clear()
 
     @torch.inference_mode()
     def _capture_graph(self, batch_size: int, num_beam: int):
