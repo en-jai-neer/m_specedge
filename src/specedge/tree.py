@@ -23,6 +23,7 @@ class Tree:
         self.PROMPT = torch.tensor(0, device=self._device)
         self.GENERATED = torch.tensor(5, device=self._device)
         self.PROCESSED = torch.tensor(10, device=self._device)
+        self.PROACTIVE_CANDIDATE = torch.tensor(12, device=self._device)
         self.CANDIDATE = torch.tensor(15, device=self._device)
         self.POST_CANDIDATE = torch.tensor(20, device=self._device)
         self.POST_PROCESSED = torch.tensor(25, device=self._device)

@@ -360,9 +360,14 @@ class SpecExecClient:
                 break
 
             # Early exit: stop growing if best candidate confidence is low
+            # Uses the same confidence_threshold as depth reduction.
+            # To disable early exit while keeping depth reduction, set
+            # max_depth_reduction > 0 with confidence_threshold (early exit
+            # is independently controlled by this flag).
             if (
                 self._proactive_client is not None
                 and self._proactive_client._confidence_threshold is not None
+                and self._proactive_client._max_depth_reduction == 0  # only early exit when no depth reduction
                 and cnt > 0  # always build at least 2 depths
                 and beam_logprobs.max().item() < self._proactive_client._confidence_threshold
             ):
@@ -765,29 +770,11 @@ class SpecExecClient:
 
             if proactive_match:
                 self._proactive_draft = True
-                if proactive_depth_reduction > 0:
-                    proactive_seq_mask = best_seq_mask.clone()
-                    for i in range(proactive_depth_reduction):
-                        proactive_seq_mask[fresh_token_indices[-(i + 1)]] = False
-                else:
-                    proactive_seq_mask = best_seq_mask
                 self._reorder_by_sequence_proactive(
-                    proactive_seq_mask,
+                    best_seq_mask,
                     proactive_tree_prefix_len,  # type: ignore
                     proactive_tree_end,  # type: ignore
                 )
-                if proactive_depth_reduction > 0:
-                    self._tree.add(
-                        token_ids=extra_token_id,
-                        token_positions=self._tree.positions[
-                            self._tree.prefix_len - 1
-                        ]
-                        + 1,
-                        parent_indices=torch.tensor(
-                            [self._tree.prefix_len - 1], device=self._device
-                        ),
-                        logprobs=torch.tensor([0.0], device=self._device),
-                    )
             else:
                 self._proactive_draft = False
                 self._reorder_by_sequence(best_seq_mask)
@@ -802,15 +789,9 @@ class SpecExecClient:
                 self._tree.prefix_len = self._tree.end
                 self._tree.status[: self._tree.prefix_len - 1] = self._tree.PROMPT
 
-            # For depth-reduced proactive: extra_token is added as a tree
-            # candidate (not prefix), so don't include it in prefix_tokens.
-            # It will be accepted in the NEXT step's verification.
-            if proactive_match and proactive_depth_reduction > 0:
-                fresh_token_ids = fresh_token_ids.unsqueeze(0)
-            else:
-                fresh_token_ids = torch.cat(
-                    [fresh_token_ids, extra_token_id], dim=-1
-                ).unsqueeze(0)
+            fresh_token_ids = torch.cat(
+                [fresh_token_ids, extra_token_id], dim=-1
+            ).unsqueeze(0)
 
         # Update confidence for phase switching decision.
         # Use the logprobs from _grow_tree's last processed candidates

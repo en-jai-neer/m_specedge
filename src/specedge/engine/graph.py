@@ -274,6 +274,7 @@ class BatchGraphEngine:
                         break
 
         if _replay is not None:
+            self._logger.info("Using graph: actual=%d, graph=%d", num_beams, _graph_beams)
             # Pad input if needed
             if _graph_beams > num_beams:
                 pad = _graph_beams - num_beams

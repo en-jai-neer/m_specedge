@@ -36,6 +36,8 @@ class SpecExecProactiveDraft:
         Expand tree from the best bonus token candidate.
         """
 
+        kv = self._engine._past_key_values
+
         best_token_idx, best_token_id, depth_reduction = (
             self._get_best_bonus_token_candidate()
         )
@@ -46,11 +48,6 @@ class SpecExecProactiveDraft:
 
         prev_tree_end = self._tree.end
         prev_tree_prefix_len = self._tree.prefix_len
-
-        # When depth_reduction > 0, the proactive draft's forward passes can
-        # corrupt the main tree's KV cache. Save the main tree portion of KV
-        # before the draft and restore it after, keeping only the proactive KV.
-        pass  # removed kv backup
 
         self._tree.prefix_len = self._tree.end
 
@@ -95,8 +92,6 @@ class SpecExecProactiveDraft:
 
         self._tree.prefix_len = prev_tree_prefix_len
         self._tree.end = prev_tree_end
-
-        pass  # kv variable used above
 
         return best_token_idx, best_token_id, prefix_len, tree_end, depth_reduction
 
