@@ -770,6 +770,21 @@ class SpecExecClient:
 
             if proactive_match:
                 self._proactive_draft = True
+                # Restore proactive data into tree before reorder
+                saved = self._proactive_client._saved_data
+                if saved is not None:
+                    ps, pe = saved["pro_start"], saved["pro_end"]
+                    self._tree.tokens[ps:pe] = saved["tokens"]
+                    self._tree.positions[ps:pe] = saved["positions"]
+                    self._tree.parents[ps:pe] = saved["parents"]
+                    self._tree.status[ps:pe] = saved["status"]
+                    self._tree.logprobs[ps:pe] = saved["logprobs"]
+                    self._tree.amask[..., ps:pe, :pe] = saved["amask"]
+                    kv = self._engine._past_key_values
+                    kv.k_cache[:, 0, :, ps:pe, :] = saved["k_cache"]
+                    kv.v_cache[:, 0, :, ps:pe, :] = saved["v_cache"]
+                    self._proactive_client._saved_data = None
+
                 self._reorder_by_sequence_proactive(
                     best_seq_mask,
                     proactive_tree_prefix_len,  # type: ignore

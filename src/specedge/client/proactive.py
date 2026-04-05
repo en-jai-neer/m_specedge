@@ -30,6 +30,9 @@ class SpecExecProactiveDraft:
         # FIXME: remove hard-coded value
         self._max_len = max_len
 
+        # Separated proactive tree storage
+        self._saved_data = None
+
     @torch.inference_mode()
     def draft(self):
         """
@@ -87,13 +90,37 @@ class SpecExecProactiveDraft:
                 token_status=self._tree.POST_CANDIDATE,
             )
 
-        prefix_len = self._tree.prefix_len
-        tree_end = self._tree.end
+        pro_start = prev_tree_end  # proactive tree starts here
+        pro_end = self._tree.end
 
+        # Extract proactive data to separate storage
+        self._saved_data = {
+            "tokens": self._tree.tokens[pro_start:pro_end].clone(),
+            "positions": self._tree.positions[pro_start:pro_end].clone(),
+            "parents": self._tree.parents[pro_start:pro_end].clone(),
+            "status": self._tree.status[pro_start:pro_end].clone(),
+            "logprobs": self._tree.logprobs[pro_start:pro_end].clone(),
+            "amask": self._tree.amask[..., pro_start:pro_end, :pro_end].clone(),
+            "k_cache": kv.k_cache[:, 0, :, pro_start:pro_end, :].clone(),
+            "v_cache": kv.v_cache[:, 0, :, pro_start:pro_end, :].clone(),
+            "pro_start": pro_start,
+            "pro_end": pro_end,
+            "prefix_len": self._tree.prefix_len,  # proactive's prefix_len
+        }
+
+        # Clean tree — remove proactive data so main tree is unaffected
+        self._tree.tokens[pro_start:pro_end].zero_()
+        self._tree._data[:, pro_start:pro_end].zero_()
+        self._tree.status[pro_start:pro_end].zero_()
+        self._tree.logprobs[pro_start:pro_end].zero_()
+        kv.k_cache[:, 0, :, pro_start:pro_end, :].zero_()
+        kv.v_cache[:, 0, :, pro_start:pro_end, :].zero_()
+
+        # Restore tree state
         self._tree.prefix_len = prev_tree_prefix_len
         self._tree.end = prev_tree_end
 
-        return best_token_idx, best_token_id, prefix_len, tree_end, depth_reduction
+        return best_token_idx, best_token_id, self._saved_data["prefix_len"], pro_end, depth_reduction
 
     def _draft_multi_child(
         self, anchor_idx, depth_reduction, prev_tree_end, prev_tree_prefix_len,
