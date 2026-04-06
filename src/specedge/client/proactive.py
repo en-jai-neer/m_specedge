@@ -41,9 +41,13 @@ class SpecExecProactiveDraft:
 
         kv = self._engine._past_key_values
 
+        import time as _time
+        _leaf_t0 = _time.perf_counter()
         best_token_idx, best_token_id, depth_reduction = (
             self._get_best_bonus_token_candidate()
         )
+        _leaf_t1 = _time.perf_counter()
+        self._logger.debug("LEAF_FWD: %.1fms", (_leaf_t1-_leaf_t0)*1000)
 
         if best_token_idx is None or best_token_id is None:
             self._logger.debug("No candidate token found.")
@@ -64,8 +68,43 @@ class SpecExecProactiveDraft:
             token_status=self._tree.POST_CANDIDATE,
         )
 
+        # If cached logits available (from leaf forward in
+        # _get_best_bonus_token_candidate), skip first forward pass.
+        # Copy KV from original child position to proactive position.
+        growth_start = 0
+        if self._cached_child_logits is not None:
+            self._tree.status[first_node_idx] = self._tree.POST_PROCESSED
+
+            # Copy KV (zero_tail=False to preserve main tree)
+            self._engine.gather(
+                self._cached_child_tree_idx.unsqueeze(0),
+                torch.tensor([first_node_idx], device=self._device),
+                zero_tail=False,
+            )
+
+            token_ids, token_positions, parent_indices, beam_scores = (
+                self._get_next_beams(
+                    self._cached_child_logits.unsqueeze(0),
+                    torch.tensor([first_node_idx], device=self._device),
+                    self._tree.positions[first_node_idx].unsqueeze(0),
+                    self._tree.logprobs[first_node_idx].unsqueeze(0),
+                )
+            )
+
+            if token_ids.size(-1) > 0:
+                self._tree.add(
+                    token_ids=token_ids,
+                    token_positions=token_positions,
+                    parent_indices=parent_indices,
+                    logprobs=beam_scores,
+                    token_status=self._tree.POST_CANDIDATE,
+                )
+
+            growth_start = 1
+            self._cached_child_logits = None
+
         # grow tree from the best bonus token candidate
-        for idx in range(self._max_beam_len):
+        for idx in range(growth_start, self._max_beam_len):
             self._logger.debug(
                 "Growing tree proactively: %d / %d", idx + 1, self._max_beam_len
             )
@@ -93,6 +132,8 @@ class SpecExecProactiveDraft:
         pro_start = prev_tree_end  # proactive tree starts here
         pro_end = self._tree.end
 
+        _t0 = _time.perf_counter()
+
         # Extract proactive data to separate storage
         self._saved_data = {
             "tokens": self._tree.tokens[pro_start:pro_end].clone(),
@@ -105,8 +146,10 @@ class SpecExecProactiveDraft:
             "v_cache": kv.v_cache[:, 0, :, pro_start:pro_end, :].clone(),
             "pro_start": pro_start,
             "pro_end": pro_end,
-            "prefix_len": self._tree.prefix_len,  # proactive's prefix_len
+            "prefix_len": self._tree.prefix_len,
         }
+
+        _t1 = _time.perf_counter()
 
         # Clean tree — remove proactive data so main tree is unaffected
         self._tree.tokens[pro_start:pro_end].zero_()
@@ -115,6 +158,12 @@ class SpecExecProactiveDraft:
         self._tree.logprobs[pro_start:pro_end].zero_()
         kv.k_cache[:, 0, :, pro_start:pro_end, :].zero_()
         kv.v_cache[:, 0, :, pro_start:pro_end, :].zero_()
+
+        _t2 = _time.perf_counter()
+        self._logger.debug(
+            "SAVE_CLEAN: nodes=%d save=%.1fms clean=%.1fms total=%.1fms",
+            pro_end - pro_start, (_t1-_t0)*1000, (_t2-_t1)*1000, (_t2-_t0)*1000,
+        )
 
         # Restore tree state
         self._tree.prefix_len = prev_tree_prefix_len
@@ -366,6 +415,12 @@ class SpecExecProactiveDraft:
                     child_in_leaves = (
                         input_indices == shallow_child_idx
                     ).nonzero(as_tuple=True)[0]
+                    self._logger.debug(
+                        "CACHE_CHECK: child_idx=%s in_leaves=%d n_input=%d child_status=%d",
+                        shallow_child_idx, child_in_leaves.numel(),
+                        input_indices.numel(),
+                        self._tree.status[shallow_child_idx].item(),
+                    )
                     if child_in_leaves.numel() > 0:
                         self._cached_child_logits = logits[
                             child_in_leaves[0]
@@ -380,7 +435,7 @@ class SpecExecProactiveDraft:
 
         return best_token_idx, best_token_id, depth_reduction
 
-    def _pick_best_existing_child(self, anchor_depth):
+    def _pick_best_existing_child(self, anchor_depth, leaf_indices=None):
         """
         Pick the best (parent, child) pair from existing tree nodes,
         where parent is at anchor_depth and child is at anchor_depth+1.
@@ -389,6 +444,8 @@ class SpecExecProactiveDraft:
 
         Args:
             anchor_depth: Depth of the parent node (relative to prefix).
+            leaf_indices: If provided, only consider children that are in this
+                set (for cached logits compatibility).
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -404,6 +461,11 @@ class SpecExecProactiveDraft:
         )
         child_mask = self._tree.positions[tree_range] == child_position
         child_indices = tree_range[child_mask]
+
+        # Filter to only children in leaf_indices (if provided)
+        if leaf_indices is not None:
+            in_leaves = torch.isin(child_indices, leaf_indices)
+            child_indices = child_indices[in_leaves]
 
         if child_indices.numel() == 0:
             return None, None, None
@@ -463,8 +525,10 @@ class SpecExecProactiveDraft:
             torch.Tensor: leave nodes' indices
         """
 
-        # get unique parent indices
-        parent_indices = torch.unique(self._tree.parents)
+        # get unique parent indices (only within active tree range)
+        parent_indices = torch.unique(
+            self._tree.parents[self._tree.prefix_len : self._tree.end]
+        )
 
         # mask for tokens that are not parents
         candidate_leaf_mask = ~torch.isin(

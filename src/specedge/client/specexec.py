@@ -79,6 +79,7 @@ class SpecExecClient:
 
             # Whether Proactive Draft is executed in the current iter
             self._proactive_draft = False
+            self._last_proactive_depth_reduction = 0
 
         # Phase switching (edge-only AR when confident)
         self._phase_switching = config.phase_switching
@@ -206,6 +207,7 @@ class SpecExecClient:
                     "client_preprocess": target_stats["preprocess_t"],
                     "client_wait": target_stats["wait_t"],
                     "client_postprocess": target_stats["postprocess_t"],
+                    "proactive_draft": target_stats["proactive_draft_t"],
                     "end_to_end": target_t.elapsed,
                     "prefill": target_stats["prefill"],
                     "proactive": target_stats["proactive"],
@@ -321,7 +323,12 @@ class SpecExecClient:
 
         max_beam_len = self._max_beam_len
         if self._proactive_type == "included" and self._proactive_draft:
-            max_beam_len = max(0, self._max_beam_len - config.proactive_max_beam_len)
+            # Account for depth_reduction: proactive tree has 1 fewer usable
+            # level (d5' entered prefix), so grow 1 extra iteration.
+            proactive_levels = config.proactive_max_beam_len
+            if hasattr(self, '_last_proactive_depth_reduction'):
+                proactive_levels -= self._last_proactive_depth_reduction
+            max_beam_len = max(0, self._max_beam_len - proactive_levels)
 
         if torch.where(self._tree.status == self._tree.CANDIDATE)[0].numel() == 0:
             max_beam_len = 0
@@ -652,14 +659,17 @@ class SpecExecClient:
             await asyncio.sleep(0.00001)
 
             proactive_depth_reduction = 0
+            proactive_draft_t = 0.0
             if self._proactive_client is not None:
-                (
-                    root_leaf_idx,
-                    root_token_id,
-                    proactive_tree_prefix_len,
-                    proactive_tree_end,
-                    proactive_depth_reduction,
-                ) = self._proactive_client.draft()
+                with util.Timing(device=self._device, mode="sync") as _pro_t:
+                    (
+                        root_leaf_idx,
+                        root_token_id,
+                        proactive_tree_prefix_len,
+                        proactive_tree_end,
+                        proactive_depth_reduction,
+                    ) = self._proactive_client.draft()
+                proactive_draft_t = _pro_t.elapsed
 
             selection, prefill_cnt = (
                 target_result.result() if target_result.done() else await target_result
@@ -768,8 +778,36 @@ class SpecExecClient:
                             and match_token == root_token_id  # type: ignore
                         )
 
+            # For depth_reduction > 0: also check if bonus(d5) matches
+            # any d5' candidate in the saved proactive tree
+            _proactive_start = proactive_tree_prefix_len
+            if proactive_match and proactive_depth_reduction > 0:
+                saved = self._proactive_client._saved_data
+                if saved is not None:
+                    # d5' candidates are children of proactive root (d4')
+                    # In saved data, parents are stored with original indices
+                    pro_start = saved["pro_start"]
+                    d4_root_pos = pro_start  # first node = d4' root
+                    saved_parents = saved["parents"]
+                    saved_tokens = saved["tokens"]
+
+                    # Find d5' nodes (children of d4' root)
+                    matched_d5_offset = None
+                    for i in range(1, len(saved_parents)):
+                        if saved_parents[i] == d4_root_pos and saved_tokens[i] == extra_token_id:
+                            matched_d5_offset = i
+                            break
+
+                    if matched_d5_offset is not None:
+                        # d5 matched! Use proactive from matched d5' position
+                        _proactive_start = pro_start + matched_d5_offset
+                    else:
+                        # d5 didn't match → discard proactive
+                        proactive_match = False
+
             if proactive_match:
                 self._proactive_draft = True
+                self._last_proactive_depth_reduction = proactive_depth_reduction
                 # Restore proactive data into tree before reorder
                 saved = self._proactive_client._saved_data
                 if saved is not None:
@@ -787,11 +825,12 @@ class SpecExecClient:
 
                 self._reorder_by_sequence_proactive(
                     best_seq_mask,
-                    proactive_tree_prefix_len,  # type: ignore
+                    _proactive_start,  # type: ignore
                     proactive_tree_end,  # type: ignore
                 )
             else:
                 self._proactive_draft = False
+                self._last_proactive_depth_reduction = 0
                 self._reorder_by_sequence(best_seq_mask)
                 self._tree.add(
                     token_ids=extra_token_id,
@@ -822,6 +861,7 @@ class SpecExecClient:
             "preprocess_t": preprocess_t.elapsed,
             "wait_t": wait_t.elapsed,
             "postprocess_t": postprocess_t.elapsed,
+            "proactive_draft_t": proactive_draft_t,
             "num_accepted_tokens": fresh_token_ids.size(-1),
             "prefill": prefill_cnt,
             "previous_proactive": self._previous_proactive_draft
