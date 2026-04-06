@@ -84,7 +84,7 @@ The `specedge.example.yaml` configuration file contains the following settings:
 - `host`: Server endpoint (e.g., 127.0.0.1:8000)
 - `process_name`: Client process identifier for logging
 - `draft_model`: HuggingFace model path for draft generation (e.g., Qwen/Qwen3-1.7B)
-- `dataset`: Benchmark dataset name (c4, mtbench, oasst, wikitext and specbench)
+- `dataset`: Benchmark dataset name (c4, mtbench, oasst, wikitext, specbench, mmlu_pro, math500, gsm8k, humaneval, ifeval)
 - `sample_req_cnt`: Sampling frequency of requests from dataset
 - `reasoning`: Enable reasoning
 - `req_offset`: Offset for request sampling
@@ -92,6 +92,11 @@ The `specedge.example.yaml` configuration file contains the following settings:
 - `proactive`: Proactive edge drafting configuration
   - `type`: Proactive drafting mode (excluded/included)
   - `max_n_beams`, `max_beam_len`, `max_branch_width`, `max_budget`: Proactive drafting parameters
+  - `confidence_threshold`: Accumulated logprob threshold for depth reduction fallback
+  - `max_depth_reduction`: Max levels to fall back (0 to disable, 1-2 typical)
+  - `depth_reduction_mode`: `single` (pick best child) or `multi` (use all children at target depth)
+  - `adaptive`: Enable adaptive proactive tree sizing (see [Adaptive Proactive](#adaptive-proactive))
+- `additional_latency_ms`: Artificial one-way network latency in ms for testing (0 to disable)
 - `max_new_tokens`: Maximum tokens to generate per request
 - `max_request_num`: Total requests to process (-1 for all)
 
@@ -208,6 +213,44 @@ SpecEdge uses a tree-based speculative decoding approach to generate multiple ca
 - `max_budget`: Maximum total number of nodes allowed in the speculation tree (excluding the prefix). This parameter controls the overall tree size by pruning nodes with lower probabilities. After tree construction, if the number of nodes exceeds `max_budget`, only the top `max_budget` nodes based on cumulative log probabilities are retained. The budget mechanism uses a priority-based filtering approach with a decay factor (0.9) applied to parent node scores.
 
 This speculative decoding approach is based on the SpecExec algorithm. For more details, please refer to the [SpecExec paper](https://github.com/yandex-research/specexec).
+
+## Adaptive Proactive
+
+When `proactive.adaptive: true`, the proactive draft tree depth is automatically adjusted at runtime to fill the server wait window. Instead of a fixed `max_beam_len`, the system measures server RTT and edge forward cost, then grows the proactive tree until the time budget is exhausted.
+
+### How it works
+
+1. **Server reports verify time** (`server_e2e_ms`) in every gRPC response
+2. **Client estimates RTT** = server_e2e + network overhead (EMA-smoothed)
+3. **Time budget** = EMA(RTT) is passed to the proactive draft
+4. **Growth loop** checks before each forward pass: if `elapsed + est_next_fwd > budget`, stop
+5. **Depth compensation** automatically adjusts main draft growth based on actual proactive depth
+
+When combined with depth reduction (`max_depth_reduction: 1`), cached logits allow one extra growth iteration within the same time budget, effectively gaining +1 tree depth for free.
+
+### Configuration
+
+```yaml
+proactive:
+  type: included
+  max_beam_len: 8             # upper bound (adaptive will use less if RTT is short)
+  adaptive: true              # enable adaptive sizing
+  confidence_threshold: -0.3  # depth reduction threshold
+  max_depth_reduction: 1      # enable cached logits (+1 depth)
+```
+
+The `max_beam_len` serves as an upper bound. The system starts conservatively (budget=20ms) and converges to the optimal depth within ~7 steps.
+
+### Latency simulation
+
+For testing edge-cloud scenarios on a same-node setup, use `additional_latency_ms` to inject artificial network latency:
+
+```yaml
+client:
+  additional_latency_ms: 25   # one-way latency in ms (applied bidirectionally on server side)
+```
+
+This adds `25ms` delay before and after server verify, simulating 50ms round-trip network overhead. The adaptive system automatically grows a deeper proactive tree to fill the longer wait window.
 
 ## Citation
 

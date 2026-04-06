@@ -43,6 +43,8 @@ client:
     depth_reduction_mode: single  # single: pick best child; multi: use existing children at target depth
     multi_child_limit: 4         # max children to copy in multi mode (null for no limit)
     # Note: multi mode trades depth for width; only beneficial with large budgets
+    adaptive: false              # enable adaptive proactive tree sizing (auto-adjusts depth to fill server RTT)
+  additional_latency_ms: 0       # artificial one-way network latency in ms (bidirectional, for testing)
   max_new_tokens: 64
   max_request_num: 24 #-1
 node:
