@@ -74,6 +74,7 @@ def main(config_file: str):
     proactive_max_depth_reduction = config["client"]["proactive"].get("max_depth_reduction", "null")
     proactive_depth_reduction_mode = config["client"]["proactive"].get("depth_reduction_mode", "single")
     proactive_multi_child_limit = config["client"]["proactive"].get("multi_child_limit", "null")
+    adaptive_proactive = config["client"]["proactive"].get("adaptive", False)
 
     logger.debug("proactive_type: %s", proactive_type)
     logger.debug("proactive_max_n_beams: %s", proactive_max_n_beams)
@@ -85,6 +86,8 @@ def main(config_file: str):
     # experiment configuration
     max_new_tokens = config["client"]["max_new_tokens"]
     max_request_num = config["client"]["max_request_num"]
+
+    additional_latency = config["client"].get("additional_latency_ms", 0)
 
     # node configuration
     nodes = config["node"]
@@ -125,11 +128,13 @@ def main(config_file: str):
                 "SPECEDGE_PROACTIVE_MAX_DEPTH_REDUCTION": proactive_max_depth_reduction,
                 "SPECEDGE_PROACTIVE_DEPTH_REDUCTION_MODE": proactive_depth_reduction_mode,
                 "SPECEDGE_PROACTIVE_MULTI_CHILD_LIMIT": proactive_multi_child_limit,
+                "SPECEDGE_ADAPTIVE_PROACTIVE": str(adaptive_proactive),
                 "SPECEDGE_MAX_NEW_TOKENS": max_new_tokens,
                 "SPECEDGE_MAX_REQUEST_NUM": max_request_num,
                 "SPECEDGE_REQ_OFFSET": req_offset,
                 "SPECEDGE_SAMPLE_REQ_CNT": sample_req_cnt,
                 "SPECEDGE_HOST": host,
+                "SPECEDGE_ADDITIONAL_LATENCY_MS": additional_latency,
                 "SPECEDGE_CLIENT_IDX": client_idx,
                 "SPECEDGE_REASONING": reasoning,
                 "SPECEDGE_QUANTIZE": quantize,

@@ -13,6 +13,12 @@ from specedge.tree import Tree
 
 
 class SpecExecClient:
+    # Class-level EMA state — persists across queries (new instance per query)
+    _shared_ema_server_rtt = None
+    _shared_ema_forward_cost = None
+    _shared_proactive_time_budget = 20.0  # start small → measure RTT on first step
+    _shared_network_overhead = 5.0  # default 5ms, updated when measurable
+
     def __init__(
         self,
         engine,
@@ -64,7 +70,11 @@ class SpecExecClient:
             dtype=self._dtype,
             max_len=self._engine.max_len,
         )
-        self._validator = GrpcClientController(host=config.host, device=self._device)
+        self._validator = GrpcClientController(
+            host=config.host,
+            device=self._device,
+            additional_latency_ms=getattr(config, 'additional_latency_ms', 0),
+        )
 
         self._proactive_client: Optional[SpecExecProactiveDraft] = None
         if self._proactive_type != "disabled":
@@ -80,6 +90,12 @@ class SpecExecClient:
             # Whether Proactive Draft is executed in the current iter
             self._proactive_draft = False
             self._last_proactive_depth_reduction = 0
+            self._last_actual_proactive_depth = 0
+
+            # Adaptive proactive sizing (EMA state shared across queries)
+            self._adaptive_proactive = config.adaptive_proactive
+            self._ema_alpha = 0.5
+            self._safety_margin = 1.0
 
         # Phase switching (edge-only AR when confident)
         self._phase_switching = config.phase_switching
@@ -213,6 +229,9 @@ class SpecExecClient:
                     "proactive": target_stats["proactive"],
                     "prev_proactive": target_stats["previous_proactive"],
                     "proactive_depth_reduction": target_stats["proactive_depth_reduction"],
+                    "proactive_actual_depth": target_stats["proactive_actual_depth"],
+                    "proactive_time_budget": target_stats["proactive_time_budget"],
+                    "ema_server_rtt": target_stats["ema_server_rtt"],
                     "phase": "B",
                 },
                 "num_accepted_tokens": target_stats["num_accepted_tokens"],
@@ -323,9 +342,10 @@ class SpecExecClient:
 
         max_beam_len = self._max_beam_len
         if self._proactive_type == "included" and self._proactive_draft:
-            # Account for depth_reduction: proactive tree has 1 fewer usable
-            # level (d5' entered prefix), so grow 1 extra iteration.
-            proactive_levels = config.proactive_max_beam_len
+            if self._adaptive_proactive:
+                proactive_levels = self._last_actual_proactive_depth
+            else:
+                proactive_levels = config.proactive_max_beam_len
             if hasattr(self, '_last_proactive_depth_reduction'):
                 proactive_levels -= self._last_proactive_depth_reduction
             max_beam_len = max(0, self._max_beam_len - proactive_levels)
@@ -366,24 +386,8 @@ class SpecExecClient:
                 self._logger.debug("Max budget reached. early stopping")
                 break
 
-            # Early exit: stop growing if best candidate confidence is low
-            # Uses the same confidence_threshold as depth reduction.
-            # To disable early exit while keeping depth reduction, set
-            # max_depth_reduction > 0 with confidence_threshold (early exit
-            # is independently controlled by this flag).
-            if (
-                self._proactive_client is not None
-                and self._proactive_client._confidence_threshold is not None
-                and self._proactive_client._max_depth_reduction == 0  # only early exit when no depth reduction
-                and cnt > 0  # always build at least 2 depths
-                and beam_logprobs.max().item() < self._proactive_client._confidence_threshold
-            ):
-                self._logger.info(
-                    "Early exit at depth %d/%d: confidence %.3f < threshold %.3f",
-                    cnt + 1, max_beam_len, beam_logprobs.max().item(),
-                    self._proactive_client._confidence_threshold,
-                )
-                break
+            # TODO: early exit (stop growing when confidence is low)
+            # Will be implemented as a separate feature with its own config.
 
             self._tree.add(
                 token_ids=next_beam_ids,
@@ -643,6 +647,9 @@ class SpecExecClient:
         with util.Timing(device=self._device, mode=self._target_time_mode) as wait_t:
             prefix = self._prompt if prefill else None
 
+            import time as _time
+            t_request_sent = _time.perf_counter()
+
             target_result = asyncio.create_task(
                 self._validator.request(
                     client_idx=self._client_idx,
@@ -660,6 +667,8 @@ class SpecExecClient:
 
             proactive_depth_reduction = 0
             proactive_draft_t = 0.0
+            actual_proactive_depth = 0
+            avg_forward_cost = None
             if self._proactive_client is not None:
                 with util.Timing(device=self._device, mode="sync") as _pro_t:
                     (
@@ -668,12 +677,51 @@ class SpecExecClient:
                         proactive_tree_prefix_len,
                         proactive_tree_end,
                         proactive_depth_reduction,
-                    ) = self._proactive_client.draft()
+                        actual_proactive_depth,
+                        avg_forward_cost,
+                    ) = self._proactive_client.draft(
+                        time_budget=SpecExecClient._shared_proactive_time_budget,
+                    )
                 proactive_draft_t = _pro_t.elapsed
 
-            selection, prefill_cnt = (
-                target_result.result() if target_result.done() else await target_result
+            # Check if server finished during proactive (before awaiting)
+            _server_done_early = target_result.done()
+
+            selection, prefill_cnt, server_e2e_ms = (
+                target_result.result() if _server_done_early else await target_result
             )
+
+            # Update adaptive proactive EMAs (skip prefill — unstable timing)
+            if self._adaptive_proactive and self._proactive_client is not None and not prefill:
+                total_wait_ms = (_time.perf_counter() - t_request_sent) * 1000
+                # Estimate RTT from server_e2e + network overhead.
+                # Network overhead: when server is bottleneck (proactive < RTT),
+                # network = total_wait - server_e2e. Otherwise use last known.
+                if not _server_done_early:
+                    # Server was bottleneck — can measure network overhead
+                    network_ms = total_wait_ms - server_e2e_ms
+                    SpecExecClient._shared_network_overhead = network_ms
+                # RTT = server_e2e + network overhead (always available)
+                net = getattr(SpecExecClient, '_shared_network_overhead', 5.0)
+                server_rtt_ms = server_e2e_ms + net
+                if SpecExecClient._shared_ema_server_rtt is None:
+                    SpecExecClient._shared_ema_server_rtt = server_rtt_ms
+                else:
+                    SpecExecClient._shared_ema_server_rtt = (
+                        self._ema_alpha * server_rtt_ms
+                        + (1 - self._ema_alpha) * SpecExecClient._shared_ema_server_rtt
+                    )
+                if avg_forward_cost is not None:
+                    if SpecExecClient._shared_ema_forward_cost is None:
+                        SpecExecClient._shared_ema_forward_cost = avg_forward_cost
+                    else:
+                        SpecExecClient._shared_ema_forward_cost = (
+                            self._ema_alpha * avg_forward_cost
+                            + (1 - self._ema_alpha) * SpecExecClient._shared_ema_forward_cost
+                        )
+                SpecExecClient._shared_proactive_time_budget = (
+                    SpecExecClient._shared_ema_server_rtt * self._safety_margin
+                )
 
         with util.Timing(
             device=self._device, mode=self._target_time_mode
@@ -808,6 +856,7 @@ class SpecExecClient:
             if proactive_match:
                 self._proactive_draft = True
                 self._last_proactive_depth_reduction = proactive_depth_reduction
+                self._last_actual_proactive_depth = actual_proactive_depth
                 # Restore proactive data into tree before reorder
                 saved = self._proactive_client._saved_data
                 if saved is not None:
@@ -831,6 +880,7 @@ class SpecExecClient:
             else:
                 self._proactive_draft = False
                 self._last_proactive_depth_reduction = 0
+                self._last_actual_proactive_depth = 0
                 self._reorder_by_sequence(best_seq_mask)
                 self._tree.add(
                     token_ids=extra_token_id,
@@ -871,6 +921,9 @@ class SpecExecClient:
             "proactive_depth_reduction": proactive_depth_reduction
             if self._proactive_client
             else 0,
+            "proactive_actual_depth": actual_proactive_depth,
+            "proactive_time_budget": SpecExecClient._shared_proactive_time_budget,
+            "ema_server_rtt": SpecExecClient._shared_ema_server_rtt if self._adaptive_proactive else None,
         }
 
         return fresh_token_ids, stats

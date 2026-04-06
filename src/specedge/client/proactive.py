@@ -34,14 +34,19 @@ class SpecExecProactiveDraft:
         self._saved_data = None
 
     @torch.inference_mode()
-    def draft(self):
+    def draft(self, time_budget=None):
         """
         Expand tree from the best bonus token candidate.
+
+        Args:
+            time_budget: Optional time budget in milliseconds. If set,
+                growth loop stops when next iteration would exceed budget.
         """
+        import time as _time
+        draft_start = _time.perf_counter()
 
         kv = self._engine._past_key_values
 
-        import time as _time
         _leaf_t0 = _time.perf_counter()
         best_token_idx, best_token_id, depth_reduction = (
             self._get_best_bonus_token_candidate()
@@ -51,7 +56,7 @@ class SpecExecProactiveDraft:
 
         if best_token_idx is None or best_token_id is None:
             self._logger.debug("No candidate token found.")
-            return None, None, None, None, 0
+            return None, None, None, None, 0, 0, None
 
         prev_tree_end = self._tree.end
         prev_tree_prefix_len = self._tree.prefix_len
@@ -104,7 +109,24 @@ class SpecExecProactiveDraft:
             self._cached_child_logits = None
 
         # grow tree from the best bonus token candidate
-        for idx in range(growth_start, self._max_beam_len):
+        # When cached logits skip a forward, allow 1 extra growth iteration
+        # so total tree depth matches non-cached case for same time budget.
+        effective_max = self._max_beam_len + growth_start
+        iteration_costs = []
+        actual_depth = growth_start  # levels grown so far (cached counts as 1)
+        for idx in range(growth_start, effective_max):
+            # Time-budget check: will this iteration exceed budget?
+            if time_budget is not None and iteration_costs:
+                elapsed = (_time.perf_counter() - draft_start) * 1000
+                est_next = sum(iteration_costs) / len(iteration_costs)
+                if elapsed + est_next > time_budget:
+                    self._logger.debug(
+                        "Time budget: elapsed=%.1fms + est=%.1fms > budget=%.1fms, stop at depth %d",
+                        elapsed, est_next, time_budget, actual_depth,
+                    )
+                    break
+
+            iter_start = _time.perf_counter()
             self._logger.debug(
                 "Growing tree proactively: %d / %d", idx + 1, self._max_beam_len
             )
@@ -118,6 +140,8 @@ class SpecExecProactiveDraft:
                 )
             )
 
+            iteration_costs.append((_time.perf_counter() - iter_start) * 1000)
+
             if token_ids.size(-1) == 0:
                 break
 
@@ -128,6 +152,7 @@ class SpecExecProactiveDraft:
                 logprobs=beam_scores,
                 token_status=self._tree.POST_CANDIDATE,
             )
+            actual_depth = idx + 1
 
         pro_start = prev_tree_end  # proactive tree starts here
         pro_end = self._tree.end
@@ -169,7 +194,8 @@ class SpecExecProactiveDraft:
         self._tree.prefix_len = prev_tree_prefix_len
         self._tree.end = prev_tree_end
 
-        return best_token_idx, best_token_id, self._saved_data["prefix_len"], pro_end, depth_reduction
+        avg_fwd_cost = (sum(iteration_costs) / len(iteration_costs)) if iteration_costs else None
+        return best_token_idx, best_token_id, self._saved_data["prefix_len"], pro_end, depth_reduction, actual_depth, avg_fwd_cost
 
     def _draft_multi_child(
         self, anchor_idx, depth_reduction, prev_tree_end, prev_tree_prefix_len,

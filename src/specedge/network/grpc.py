@@ -1,3 +1,4 @@
+import asyncio
 from typing import Optional
 
 import grpc.aio
@@ -8,11 +9,12 @@ from util import decode, encode
 
 
 class GrpcClientController:
-    def __init__(self, host: str, device: torch.device) -> None:
+    def __init__(self, host: str, device: torch.device, additional_latency_ms: int = 0) -> None:
         self.client_idx = 0
 
         self._host = host
         self._device = device
+        self._additional_latency_ms = additional_latency_ms
         self._channel = grpc.aio.insecure_channel(self._host)
         self._stub = specedge_pb2_grpc.SpecEdgeServiceStub(self._channel)
 
@@ -59,4 +61,4 @@ class GrpcClientController:
             device=self._device,
             dtype=torch.long,
             shape=input_ids.size(-1),
-        ), resp.prefill
+        ), resp.prefill, resp.server_e2e_ms

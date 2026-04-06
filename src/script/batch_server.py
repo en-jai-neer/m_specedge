@@ -97,6 +97,9 @@ def _load_config(config_file: Path):
     os.environ["SPECEDGE_NUM_CLIENTS"] = str(num_clients)
     os.environ["SPECEDGE_CACHE_PREFILL"] = str(cache_prefill)
 
+    additional_latency = config_yaml["client"].get("additional_latency_ms", 0)
+    os.environ["SPECEDGE_ADDITIONAL_LATENCY_MS"] = str(additional_latency)
+
     log_config = log.get_default_log_config(
         Path(config.result_path) / config.exp_name, "server"
     )

@@ -160,13 +160,15 @@ def _configure_logging_compat(log_config: dict):
     result_queue_handler = logging.handlers.QueueHandler(rq)
     QueueListener(rq, result_handler)
 
-    # root logger
+    # root logger (clear inherited handlers from fork)
     root = logging.getLogger()
+    root.handlers.clear()
     root.setLevel(logging.DEBUG)
     root.addHandler(queue_handler)
 
-    # result logger
+    # result logger (clear inherited handlers from fork)
     result_logger = logging.getLogger("custom_log_result")
+    result_logger.handlers.clear()
     result_logger.setLevel(logging.INFO)
     result_logger.propagate = False
     result_logger.addHandler(result_queue_handler)

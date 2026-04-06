@@ -164,6 +164,11 @@ class SpecEdgeClientConfig(metaclass=_ConfigMeta):
             )
         except ValueError:
             cls.proactive_multi_child_limit = None
+        cls.adaptive_proactive = (
+            cls._from_env("SPECEDGE_ADAPTIVE_PROACTIVE") == "True"
+            if "SPECEDGE_ADAPTIVE_PROACTIVE" in os.environ
+            else False
+        )
 
         # token generation configuration
         cls.max_new_tokens = int(cls._from_env("SPECEDGE_MAX_NEW_TOKENS"))
@@ -173,6 +178,12 @@ class SpecEdgeClientConfig(metaclass=_ConfigMeta):
 
         # server configuration
         cls.host = cls._from_env("SPECEDGE_HOST")
+        try:
+            cls.additional_latency_ms = int(
+                cls._from_env("SPECEDGE_ADDITIONAL_LATENCY_MS")
+            )
+        except ValueError:
+            cls.additional_latency_ms = 0
         cls.client_idx = int(cls._from_env("SPECEDGE_CLIENT_IDX"))
 
         cls._initialized = True
@@ -262,6 +273,12 @@ class SpecEdgeBatchServerConfig(metaclass=_ConfigMeta):
         cls.max_budget = int(cls._from_env("SPECEDGE_MAX_BUDGET"))
         cls.num_clients = int(cls._from_env("SPECEDGE_NUM_CLIENTS"))
         cls.cache_prefill = True #cls._from_env("SPECEDGE_CACHE_PREFILL") == "True"
+        try:
+            cls.additional_latency_ms = int(
+                cls._from_env("SPECEDGE_ADDITIONAL_LATENCY_MS")
+            )
+        except ValueError:
+            cls.additional_latency_ms = 0
 
         cls._initialized = True
 

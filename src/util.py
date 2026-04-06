@@ -260,26 +260,45 @@ def load_dataset(
     dataset_name = f"{name.lower()}_prompts"
 
     try:
-        if dataset_name == "specbench_prompts":
+        if dataset_name in ("specbench_prompts", "mtbench_prompts"):
             if model_name is None:
-                raise ValueError("Model name is required for specbench dataset.")
+                raise ValueError("Model name is required for this dataset.")
 
-            file_path = f"data/{dataset_name}.jsonl"
-            questions = []
             _tokenizer = load_tokenizer(model_name)
+            questions = []
 
-            with open(file_path, "r") as question_file:
-                for line in question_file:
-                    if line:
-                        raw_question = json.loads(line)
-                        chat = [{"role": "user", "content": raw_question["turns"][0]}]
-                        conv = _tokenizer.apply_chat_template(
-                            chat,
-                            tokenize=False,
-                            enable_thinking=reasoning,
-                            add_generation_prompt=True,
-                        )
-                        questions.append(conv)
+            if dataset_name == "specbench_prompts":
+                file_path = f"data/{dataset_name}.jsonl"
+                with open(file_path, "r") as question_file:
+                    for line in question_file:
+                        if line:
+                            raw_question = json.loads(line)
+                            chat = [{"role": "user", "content": raw_question["turns"][0]}]
+                            conv = _tokenizer.apply_chat_template(
+                                chat,
+                                tokenize=False,
+                                enable_thinking=reasoning,
+                                add_generation_prompt=True,
+                            )
+                            questions.append(conv)
+            else:  # mtbench
+                file_path = f"data/{dataset_name}.json"
+                with open(file_path, "r") as f:
+                    data = json.load(f)
+                for item in data:
+                    raw = item[1]
+                    start = raw.find("[INST]") + 6
+                    end = raw.find("[/INST]")
+                    question = raw[start:end].strip()
+                    chat = [{"role": "user", "content": question}]
+                    conv = _tokenizer.apply_chat_template(
+                        chat,
+                        tokenize=False,
+                        enable_thinking=reasoning,
+                        add_generation_prompt=True,
+                    )
+                    questions.append(conv)
+
             return questions
 
         # Benchmark datasets

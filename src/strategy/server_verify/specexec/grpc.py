@@ -25,6 +25,7 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         self._loop = asyncio.get_event_loop()
         self._synced = 0
         self._num_clients = config.num_clients
+        self._additional_latency_ms = getattr(config, 'additional_latency_ms', 0)
         self._all_sync = asyncio.Condition()
 
         self._shutdown_event = shutdown_event
@@ -85,15 +86,25 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         return specedge_pb2.SyncResponse()
 
     async def Validate(self, request, context):
+        import time as _time
         self._logger.info("Received request: %s", request.client_idx)
         fut = asyncio.Future()
 
         with self._resp_lock:
             self._resp_futures[request.client_idx] = fut
 
+        if self._additional_latency_ms > 0:
+            await asyncio.sleep(self._additional_latency_ms / 1000)  # send delay
+
         self._recv_queue.put(request.SerializeToString())
-        selection, prefill_cnt = await asyncio.wait_for(fut, timeout=5.0)
-        return specedge_pb2.ValidateResponse(selection=selection, prefill=prefill_cnt)
+        selection, prefill_cnt, server_forward_ms = await asyncio.wait_for(fut, timeout=5.0)
+
+        if self._additional_latency_ms > 0:
+            await asyncio.sleep(self._additional_latency_ms / 1000)  # recv delay
+
+        return specedge_pb2.ValidateResponse(
+            selection=selection, prefill=prefill_cnt, server_e2e_ms=server_forward_ms,
+        )
 
     def _init_inference_loop(self):
         self._inference_process = mp.Process(
@@ -555,7 +566,7 @@ class InferenceController:
             n = actual_n_beams_per_batch[batch_idx]
             self._resp_queue.put(
                 (
-                    (util.encode(selection[batch_idx, :n]), len(prefill_indices)),
+                    (util.encode(selection[batch_idx, :n]), len(prefill_indices), forward_t.elapsed),
                     client_idx.item(),
                 )
             )

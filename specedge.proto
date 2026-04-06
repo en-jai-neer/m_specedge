@@ -23,6 +23,7 @@ message ValidateRequest {
 message ValidateResponse {
     bytes selection = 1;
     int32 prefill = 2;
+    float server_e2e_ms = 3;
 }
 
 message SyncRequest { }
