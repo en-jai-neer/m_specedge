@@ -252,6 +252,15 @@ client:
 
 This adds `25ms` delay before and after server verify, simulating 50ms round-trip network overhead. The adaptive system automatically grows a deeper proactive tree to fill the longer wait window.
 
+## Experiment Results
+
+Detailed analysis documents are in [`docs/`](docs/):
+
+- [**Depth Reduction & Adaptive Proactive**](docs/depth_reduction_analysis.md) — DR throughput tradeoffs, adaptive proactive sizing across latency configs, convergence analysis
+- [**Jetson Edge Results**](docs/jetson_results.md) — Jetson Orin with FP16/GPTQ Int8, adaptive behavior on real edge hardware
+- [**Benchmark Accuracy**](docs/benchmark_accuracy.md) — Standalone and SpecEdge accuracy on MMLU-Pro, GSM8K, MATH-500, HumanEval
+- [**Server-First Probe (Offload)**](docs/offload_analysis.md) — Phase switching throughput/accuracy tradeoffs
+
 ## Citation
 
 ```
