@@ -18,6 +18,9 @@ class SpecExecClient:
     _shared_ema_forward_cost = None
     _shared_proactive_time_budget = 20.0  # start small → measure RTT on first step
     _shared_network_overhead = 5.0  # default 5ms, updated when measurable
+    _shared_ema_accept_rate = None
+    _shared_ema_draft_time = None
+    _shared_ema_edge_fwd_cost = None
 
     def __init__(
         self,
@@ -106,6 +109,10 @@ class SpecExecClient:
         self._gap_token_ids = []  # tokens generated in edge phase (for server KV catch-up)
         self._last_confidence = 0.0  # confidence from previous step (no extra forward)
 
+        # Dynamic offload
+        self._dynamic_offload = config.dynamic_offload
+        self._offload_threshold = config.offload_threshold
+
     def _verify_configs(self):
         if self._proactive_type not in ["included", "excluded", "disabled"]:
             raise ValueError(f"Invalid proactive_type: {self._proactive_type}")
@@ -145,11 +152,36 @@ class SpecExecClient:
                 and self._last_confidence >= self._phase_confidence_threshold
                 and step_idx >= self._phase_min_tokens
             ):
-                self._logger.info(
-                    "Server→Edge switch at step %d (confidence=%.3f)",
-                    step_idx, self._last_confidence,
-                )
-                _switched_to_edge = True
+                should_offload = False
+                offload_reason = ""
+
+                if self._dynamic_offload:
+                    ema_rtt = SpecExecClient._shared_ema_server_rtt
+                    ema_accept = SpecExecClient._shared_ema_accept_rate
+                    ema_draft = SpecExecClient._shared_ema_draft_time
+                    ema_edge = SpecExecClient._shared_ema_edge_fwd_cost
+
+                    if all(v is not None for v in [ema_rtt, ema_accept, ema_draft, ema_edge]):
+                        server_tput = ema_accept / (ema_draft + ema_rtt)
+                        edge_tput = 1.0 / ema_edge
+                        ratio = edge_tput / server_tput if server_tput > 0 else float('inf')
+                        if ratio > self._offload_threshold:
+                            should_offload = True
+                            offload_reason = (
+                                f"dynamic: ratio={ratio:.2f} > {self._offload_threshold} "
+                                f"(edge={edge_tput:.4f}, server={server_tput:.4f}, "
+                                f"RTT={ema_rtt:.1f}ms, accept={ema_accept:.1f}, "
+                                f"draft={ema_draft:.1f}ms, fwd={ema_edge:.1f}ms)"
+                            )
+                else:
+                    should_offload = True
+                    offload_reason = f"fixed: confidence={self._last_confidence:.3f}"
+
+                if should_offload:
+                    self._logger.info(
+                        "Server→Edge switch at step %d (%s)", step_idx, offload_reason,
+                    )
+                    _switched_to_edge = True
 
             if _switched_to_edge:
                 fresh_tokens = self._edge_only_cycle(req_idx, step_idx)
@@ -190,6 +222,7 @@ class SpecExecClient:
             "total_steps": step_idx,
             "generated_text": generated_text,
             "switched_to_edge": _switched_to_edge,
+            "offload_mode": "dynamic" if self._dynamic_offload else "fixed",
         }
         # Score against benchmark ground truth if available
         accuracy = util.score_benchmark_answer(req_idx, generated_text)
@@ -204,6 +237,25 @@ class SpecExecClient:
 
         with util.Timing(device=self._device, mode="sync") as draft_t:
             draft_stats = self._grow_tree(prefill)
+
+        # Update draft time + edge fwd cost EMAs for dynamic offload
+        if self._dynamic_offload and not prefill and draft_stats["forward_t"]:
+            draft_total = draft_t.elapsed
+            if SpecExecClient._shared_ema_draft_time is None:
+                SpecExecClient._shared_ema_draft_time = draft_total
+            else:
+                SpecExecClient._shared_ema_draft_time = (
+                    self._ema_alpha * draft_total
+                    + (1 - self._ema_alpha) * SpecExecClient._shared_ema_draft_time
+                )
+            edge_fwd = draft_stats["forward_t"][0]
+            if SpecExecClient._shared_ema_edge_fwd_cost is None:
+                SpecExecClient._shared_ema_edge_fwd_cost = edge_fwd
+            else:
+                SpecExecClient._shared_ema_edge_fwd_cost = (
+                    self._ema_alpha * edge_fwd
+                    + (1 - self._ema_alpha) * SpecExecClient._shared_ema_edge_fwd_cost
+                )
 
         with util.Timing(device=self._device, mode="sync") as target_t:
             fresh_token_ids, target_stats = await self._validate_tree(
@@ -232,6 +284,9 @@ class SpecExecClient:
                     "proactive_actual_depth": target_stats["proactive_actual_depth"],
                     "proactive_time_budget": target_stats["proactive_time_budget"],
                     "ema_server_rtt": target_stats["ema_server_rtt"],
+                    "ema_accept_rate": SpecExecClient._shared_ema_accept_rate,
+                    "ema_draft_time": SpecExecClient._shared_ema_draft_time,
+                    "ema_edge_fwd_cost": SpecExecClient._shared_ema_edge_fwd_cost,
                     "server_e2e_ms": target_stats["server_e2e_ms"],
                     "phase": "B",
                 },
@@ -692,8 +747,8 @@ class SpecExecClient:
                 target_result.result() if _server_done_early else await target_result
             )
 
-            # Update adaptive proactive EMAs (skip prefill — unstable timing)
-            if self._adaptive_proactive and self._proactive_client is not None and not prefill:
+            # Update EMAs for adaptive proactive and/or dynamic offload
+            if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:
                 total_wait_ms = (_time.perf_counter() - t_request_sent) * 1000
                 # Estimate RTT from server_e2e + network overhead.
                 # Network overhead: when server is bottleneck (proactive < RTT),
@@ -723,6 +778,15 @@ class SpecExecClient:
                 SpecExecClient._shared_proactive_time_budget = (
                     SpecExecClient._shared_ema_server_rtt * self._safety_margin
                 )
+                # Accept rate EMA (for dynamic offload throughput comparison)
+                accept_count = float(fresh_token_ids.size(-1))
+                if SpecExecClient._shared_ema_accept_rate is None:
+                    SpecExecClient._shared_ema_accept_rate = accept_count
+                else:
+                    SpecExecClient._shared_ema_accept_rate = (
+                        self._ema_alpha * accept_count
+                        + (1 - self._ema_alpha) * SpecExecClient._shared_ema_accept_rate
+                    )
 
         with util.Timing(
             device=self._device, mode=self._target_time_mode

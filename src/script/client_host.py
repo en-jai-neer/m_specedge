@@ -75,6 +75,8 @@ def main(config_file: str):
     proactive_depth_reduction_mode = config["client"]["proactive"].get("depth_reduction_mode", "single")
     proactive_multi_child_limit = config["client"]["proactive"].get("multi_child_limit", "null")
     adaptive_proactive = config["client"]["proactive"].get("adaptive", False)
+    dynamic_offload = config["client"].get("dynamic_offload", False)
+    offload_threshold = config["client"].get("offload_threshold", 1.5)
 
     logger.debug("proactive_type: %s", proactive_type)
     logger.debug("proactive_max_n_beams: %s", proactive_max_n_beams)
@@ -129,6 +131,8 @@ def main(config_file: str):
                 "SPECEDGE_PROACTIVE_DEPTH_REDUCTION_MODE": proactive_depth_reduction_mode,
                 "SPECEDGE_PROACTIVE_MULTI_CHILD_LIMIT": proactive_multi_child_limit,
                 "SPECEDGE_ADAPTIVE_PROACTIVE": str(adaptive_proactive),
+                "SPECEDGE_DYNAMIC_OFFLOAD": str(dynamic_offload),
+                "SPECEDGE_OFFLOAD_THRESHOLD": str(offload_threshold),
                 "SPECEDGE_MAX_NEW_TOKENS": max_new_tokens,
                 "SPECEDGE_MAX_REQUEST_NUM": max_request_num,
                 "SPECEDGE_REQ_OFFSET": req_offset,

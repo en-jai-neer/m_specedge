@@ -32,6 +32,8 @@ client:
   phase_switching: false         # enable Phase A/B adaptive generation
   phase_confidence_threshold: 0.8 # top-1 prob above this → edge-only (Phase A)
   phase_min_tokens: 4            # min tokens in Phase A before checking exit
+  dynamic_offload: false         # RTT-based offload decision (replaces fixed min_tokens timing)
+  offload_threshold: 1.5         # edge/server throughput ratio to trigger offload
   proactive:
     type: excluded
     max_n_beams: 32

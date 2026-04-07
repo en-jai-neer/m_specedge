@@ -169,6 +169,17 @@ class SpecEdgeClientConfig(metaclass=_ConfigMeta):
             if "SPECEDGE_ADAPTIVE_PROACTIVE" in os.environ
             else False
         )
+        cls.dynamic_offload = (
+            cls._from_env("SPECEDGE_DYNAMIC_OFFLOAD") == "True"
+            if "SPECEDGE_DYNAMIC_OFFLOAD" in os.environ
+            else False
+        )
+        try:
+            cls.offload_threshold = float(
+                cls._from_env("SPECEDGE_OFFLOAD_THRESHOLD")
+            )
+        except ValueError:
+            cls.offload_threshold = 1.5
 
         # token generation configuration
         cls.max_new_tokens = int(cls._from_env("SPECEDGE_MAX_NEW_TOKENS"))
