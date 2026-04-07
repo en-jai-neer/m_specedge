@@ -70,6 +70,8 @@ Config: `phase_switching: true`, `phase_confidence_threshold: 0.99`, `phase_min_
 | ∞ (no offload) | 100% | 80% (40/50) | 54.9 t/s | baseline |
 | 1.7B standalone | 0% (ref) | 59.5% (119/200) | - | - |
 
+![Offload Accuracy vs Throughput Tradeoff](offload_tradeoff.png)
+
 ### Key findings
 
 1. **Accuracy saturates at ~46% 14B usage (min=30)**: 74% accuracy = 93% of full 14B quality. Increasing beyond 46% yields diminishing returns (+6pp for remaining 54% of 14B compute).
