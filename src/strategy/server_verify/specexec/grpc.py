@@ -26,6 +26,7 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         self._synced = 0
         self._num_clients = config.num_clients
         self._additional_latency_ms = getattr(config, 'additional_latency_ms', 0)
+        self._logger.info("Additional latency: %d ms", self._additional_latency_ms)
         self._all_sync = asyncio.Condition()
 
         self._shutdown_event = shutdown_event
