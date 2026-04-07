@@ -84,6 +84,24 @@ Config: `phase_switching: true`, `phase_confidence_threshold: 0.99`, `phase_min_
 
 5. **Greedy decoding**: temp=0 eliminates sampling noise. Accept rate is 4.96 for server-verified steps, confirming very high draft-target agreement on math.
 
+### Accuracy by output length
+
+| Bucket | N | noOff | min50 | min30 | min20 | min10 | min3 |
+|--------|---|-------|-------|-------|-------|-------|------|
+| <200 tok | 9 | **100%** | 100% | 100% | 100% | 100% | 89% |
+| 200-400 tok | 22 | **100%** | 95% | 95% | 82% | 77% | 82% |
+| 400+ tok | 11 | **73%** | 55% | 55% | 36% | 55% | 45% |
+| **Total** | **50** | **80%** | **74%** | **74%** | **66%** | **66%** | **62%** |
+
+- Short queries (<200 tok): finish before offload kicks in → accuracy unaffected
+- Medium queries (200-400 tok): min=30+ covers most tokens → near-full accuracy
+- Long queries (400+ tok): even noOff only 73% — 14B struggles too. Offload degrades further
+- The "staircase" accuracy curve is driven by medium queries becoming fully 14B-verified as min_tokens increases
+
+Additional findings:
+- 8 queries are wrong in ALL configs including noOff — these are fundamentally hard problems
+- 2 queries (req 17, 30) are wrong with noOff but correct with some offload configs — 1.7B finds a different (correct) path
+
 ### Implications for offload policy
 
 - Fixed `phase_min_tokens=30` works well for MATH-500 style reasoning tasks
