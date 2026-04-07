@@ -62,6 +62,8 @@ def build_client_timeline(entries):
             "did_proactive": entry["target"].get("proactive", False),
             "prev_proactive": entry["target"].get("prev_proactive", False),
             "accepted": entry.get("num_accepted_tokens", 0),
+            "proactive_draft_dur": entry["target"].get("proactive_draft", 0),
+            "server_e2e_ms": entry["target"].get("server_e2e_ms", 0),
         })
 
     return bars
@@ -117,13 +119,18 @@ def print_utilization(client_bars, server_bars):
     for idx in client_indices:
         bars = [b for b in client_bars if b["client_idx"] == idx]
 
-        # Estimate proactive draft duration:
-        # avg normal draft - avg draft after proactive success
-        normal_drafts = [b["draft_end"] - b["draft_start"] for b in bars if not b["prev_proactive"]]
-        proactive_drafts = [b["draft_end"] - b["draft_start"] for b in bars if b["prev_proactive"]]
-        avg_normal = sum(normal_drafts) / len(normal_drafts) if normal_drafts else 0
-        avg_after = sum(proactive_drafts) / len(proactive_drafts) if proactive_drafts else 0
-        est_proactive_dur = max(avg_normal - avg_after, 0) if proactive_drafts else 0
+        # Proactive draft duration: use actual measurement if available,
+        # otherwise estimate from draft time difference
+        has_proactive_timing = any(b.get("proactive_draft_dur", 0) > 0 for b in bars)
+        if has_proactive_timing:
+            proactive_times = [b["proactive_draft_dur"] for b in bars if b.get("proactive_draft_dur", 0) > 0]
+            est_proactive_dur = sum(proactive_times) / len(proactive_times) if proactive_times else 0
+        else:
+            normal_drafts = [b["draft_end"] - b["draft_start"] for b in bars if not b["prev_proactive"]]
+            proactive_drafts = [b["draft_end"] - b["draft_start"] for b in bars if b["prev_proactive"]]
+            avg_normal = sum(normal_drafts) / len(normal_drafts) if normal_drafts else 0
+            avg_after = sum(proactive_drafts) / len(proactive_drafts) if proactive_drafts else 0
+            est_proactive_dur = max(avg_normal - avg_after, 0) if proactive_drafts else 0
 
         draft_normal = sum(b["draft_end"] - b["draft_start"] for b in bars if not b["prev_proactive"])
         draft_after_proactive = sum(b["draft_end"] - b["draft_start"] for b in bars if b["prev_proactive"])
@@ -155,11 +162,8 @@ def plot_timeline(client_bars, server_bars, num_steps=30):
         print("No data to plot")
         return
 
-    # Find global time origin
-    t_origin = min(
-        min(b["draft_start"] for b in client_bars),
-        min(b["start"] for b in server_bars),
-    )
+    # Use client time as origin (server may be on different machine/timezone)
+    t_origin = min(b["draft_start"] for b in client_bars)
 
     # Get unique client indices
     client_indices = sorted(set(b["client_idx"] for b in client_bars))
@@ -175,16 +179,7 @@ def plot_timeline(client_bars, server_bars, num_steps=30):
 
     fig, ax = plt.subplots(figsize=(16, 2 + num_clients * 1.5))
 
-    # Estimate proactive draft duration (happens every cycle during wait)
-    for idx in client_indices:
-        bars_idx = [b for b in client_bars if b["client_idx"] == idx]
-        normal = [b["draft_end"] - b["draft_start"] for b in bars_idx if not b["prev_proactive"]]
-        after = [b["draft_end"] - b["draft_start"] for b in bars_idx if b["prev_proactive"]]
-        avg_n = sum(normal) / len(normal) if normal else 0
-        avg_a = sum(after) / len(after) if after else 0
-        est = max(avg_n - avg_a, 0) if after else 0
-        for b in bars_idx:
-            b["est_proactive_dur"] = est
+    # proactive_draft_dur already in bars from build_client_timeline
 
     bar_height = 0.6
     colors = {
@@ -193,6 +188,7 @@ def plot_timeline(client_bars, server_bars, num_steps=30):
         "preprocess": "#FF9800",   # orange
         "proactive_draft": "#AB47BC",  # purple
         "wait": "#BDBDBD",         # gray
+        "network": "#FFE082",      # light yellow
         "postprocess": "#FF9800",  # orange
         "server": "#2196F3",       # blue
     }
@@ -201,12 +197,39 @@ def plot_timeline(client_bars, server_bars, num_steps=30):
     y_server = 0
     y_clients = {idx: i + 1 for i, idx in enumerate(client_indices)}
 
-    # Plot server bars
-    for bar in server_bars:
-        start = bar["start"] - t_origin
-        duration = bar["end"] - bar["start"]
-        ax.barh(y_server, duration, left=start, height=bar_height,
-                color=colors["server"], edgecolor="white", linewidth=0.5)
+    # Plot server bars: [net_send] [verify] [net_recv]
+    # Positioned within client wait window.
+    # wait_dur = network_send + server_verify + network_recv
+    # When proactive > RTT (proactive is bottleneck), wait_dur ≈ proactive
+    # and server finished somewhere inside. We still show the decomposition
+    # centered in the wait window for visualization.
+    for i, bar in enumerate(client_bars):
+        wait_start_rel = bar["wait_start"] - t_origin
+        wait_dur = bar["wait_end"] - bar["wait_start"]
+
+        # Prefer client-side server_e2e_ms (from gRPC response), fall back to server jsonl
+        server_verify_dur = bar.get("server_e2e_ms", 0) or (server_bars[i]["duration"] if i < len(server_bars) else 0)
+        # Clamp server verify to not exceed wait
+        server_verify_dur = min(server_verify_dur, wait_dur)
+        network_total = max(0, wait_dur - server_verify_dur)
+        net_half = network_total / 2
+
+        # Network send
+        if net_half > 0.5:
+            ax.barh(y_server, net_half, left=wait_start_rel,
+                    height=bar_height, color=colors["network"],
+                    edgecolor="white", linewidth=0.5)
+        # Server verify (centered)
+        ax.barh(y_server, server_verify_dur,
+                left=wait_start_rel + net_half,
+                height=bar_height, color=colors["server"],
+                edgecolor="white", linewidth=0.5)
+        # Network recv
+        if net_half > 0.5:
+            ax.barh(y_server, net_half,
+                    left=wait_start_rel + net_half + server_verify_dur,
+                    height=bar_height, color=colors["network"],
+                    edgecolor="white", linewidth=0.5)
 
     # Plot client bars
     for bar in client_bars:
@@ -228,7 +251,7 @@ def plot_timeline(client_bars, server_bars, num_steps=30):
         # Wait: split into proactive draft + pure wait
         wait_start_rel = bar["wait_start"] - t_origin
         wait_dur = bar["wait_end"] - bar["wait_start"]
-        proactive_dur = min(bar.get("est_proactive_dur", 0), wait_dur)
+        proactive_dur = min(bar.get("proactive_draft_dur", 0), wait_dur)
 
         if proactive_dur > 0:
             # Proactive draft at start of wait
@@ -268,9 +291,17 @@ def plot_timeline(client_bars, server_bars, num_steps=30):
         mpatches.Patch(color=colors["proactive_draft"], label="Proactive draft (during wait)"),
         mpatches.Patch(color=colors["preprocess"], label="Pre/Post process"),
         mpatches.Patch(color=colors["wait"], label="Wait (RTT + Server)"),
+        mpatches.Patch(color=colors["network"], label="Network Latency"),
         mpatches.Patch(color=colors["server"], label="Server Verify"),
     ]
     ax.legend(handles=legend_patches, loc="upper right", fontsize=8)
+
+    # Limit x-axis to filtered data range
+    all_starts = [b["draft_start"] - t_origin for b in client_bars]
+    all_ends = [b["post_end"] - t_origin for b in client_bars]
+    if all_starts and all_ends:
+        x_margin = (max(all_ends) - min(all_starts)) * 0.02
+        ax.set_xlim(min(all_starts) - x_margin, max(all_ends) + x_margin)
 
     ax.grid(axis="x", alpha=0.3)
     plt.tight_layout()

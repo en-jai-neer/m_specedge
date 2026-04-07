@@ -232,6 +232,7 @@ class SpecExecClient:
                     "proactive_actual_depth": target_stats["proactive_actual_depth"],
                     "proactive_time_budget": target_stats["proactive_time_budget"],
                     "ema_server_rtt": target_stats["ema_server_rtt"],
+                    "server_e2e_ms": target_stats["server_e2e_ms"],
                     "phase": "B",
                 },
                 "num_accepted_tokens": target_stats["num_accepted_tokens"],
@@ -924,6 +925,7 @@ class SpecExecClient:
             "proactive_actual_depth": actual_proactive_depth,
             "proactive_time_budget": SpecExecClient._shared_proactive_time_budget,
             "ema_server_rtt": SpecExecClient._shared_ema_server_rtt if self._adaptive_proactive else None,
+            "server_e2e_ms": server_e2e_ms,
         }
 
         return fresh_token_ids, stats
