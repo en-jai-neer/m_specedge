@@ -51,6 +51,44 @@ Config: `phase_switching: true`, `phase_confidence_threshold: 0.99`, `phase_min_
 
 4. **Server cost reduction**: GSM8K offload uses the server only for first 3 steps per request (phase_min_tokens=3), then runs entirely on edge. Server utilization drops dramatically.
 
+## MATH-500 Offload Sweep (greedy, temp=0, 50 samples)
+
+### Setup
+- Server: Qwen3-14B on A100-80GB, Edge: Qwen3-1.7B on A40
+- temperature=0 (greedy), max_new_tokens=512, adaptive=true
+- Varying `phase_min_tokens` to control offload timing
+
+### Results
+
+| min_tokens | 14B portion | Accuracy | Throughput | vs baseline |
+|-----------|------------|----------|------------|-------------|
+| 3 | 3% | 62% (31/50) | 70.6 t/s | +29% |
+| 10 | 15% | 66% (33/50) | 68.3 t/s | +24% |
+| 20 | 31% | 66% (33/50) | 65.7 t/s | +20% |
+| **30** | **46%** | **74% (37/50)** | **63.2 t/s** | **+15%** |
+| 50 | 68% | 74% (37/50) | 59.5 t/s | +8% |
+| ∞ (no offload) | 100% | 80% (40/50) | 54.9 t/s | baseline |
+| 1.7B standalone | 0% (ref) | 59.5% (119/200) | - | - |
+
+### Key findings
+
+1. **Accuracy saturates at ~46% 14B usage (min=30)**: 74% accuracy = 93% of full 14B quality. Increasing beyond 46% yields diminishing returns (+6pp for remaining 54% of 14B compute).
+
+2. **Throughput scales linearly with offload ratio**: Each percentage of 14B usage costs ~0.16 t/s. The tradeoff is predictable.
+
+3. **Sweet spot at min=30**: ~150 tokens of 14B-verified reasoning is enough to set the correct solution direction. After that, 1.7B continues the established pattern with minimal quality loss.
+
+4. **First tokens matter most**: Going from 3% → 46% 14B gains +12pp accuracy. Going from 46% → 100% gains only +6pp. This validates the server-first probe design — initial tokens carry disproportionate importance.
+
+5. **Greedy decoding**: temp=0 eliminates sampling noise. Accept rate is 4.96 for server-verified steps, confirming very high draft-target agreement on math.
+
+### Implications for offload policy
+
+- Fixed `phase_min_tokens=30` works well for MATH-500 style reasoning tasks
+- For shorter outputs (~100 tokens), min=30 may leave little room for offload
+- A proportion-based policy (e.g., "verify first 40% of tokens") could adapt to varying output lengths
+- Task-dependent: knowledge tasks (MMLU-Pro) may need higher 14B ratio
+
 ## Relationship to Adaptive Proactive
 
 Adaptive proactive and offloading address different latency regimes:
