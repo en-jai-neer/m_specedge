@@ -7,7 +7,7 @@ Standalone evaluation using `script/eval_benchmarks.py` with greedy decoding (te
 | Model | MMLU-Pro | GSM8K | MATH-500 |
 |-------|---------|-------|----------|
 | Qwen3-1.7B | 21.5% (43/200) | 75.5% (151/200) | 59.5% (119/200) |
-| Qwen3-14B | 44.0% (22/50) | - | 66.7% (2/3) |
+| Qwen3-14B | 44.0% (22/50) | - | 78.0% (39/50) |
 
 ## SpecEdge Accuracy (temperature=0.7, 200 samples)
 
