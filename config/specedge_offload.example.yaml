@@ -1,0 +1,55 @@
+# SpecEdge with Server-First Probe (Offload)
+# Starts with server-verified speculative decoding, then switches to
+# edge-only AR when confidence is high. Saves server cost on easy tokens.
+version: 1
+opt: 2
+base:
+  result_path: "result/demo"
+  exp_name: "specedge_offload"
+  seed: 42
+  ssh_key: ~/.ssh/id_ed25519_server
+  max_len: 2048
+server:
+  process_name: server
+  target_model: Qwen/Qwen3-14B
+  device: cuda:0
+  temperature: 0
+  max_batch_size: 1
+  num_clients: 1
+  batch_type: static
+  cache_prefill: true
+client:
+  host: localhost:8000
+  process_name: client
+  draft_model: Qwen/Qwen3-1.7B
+  dataset: gsm8k
+  reasoning: False
+  quantize: none
+  sample_req_cnt: 50
+  req_offset: 0
+  max_n_beams: 32
+  max_beam_len: 4
+  max_branch_width: 16
+  max_budget: 32
+  phase_switching: true        # enable server-first probe offloading
+  phase_confidence_threshold: 0.99  # switch when accept = 5/5
+  phase_min_tokens: 30         # verify first 30 steps with 14B (sweet spot)
+  dynamic_offload: false       # true = RTT-based offload decision
+  offload_threshold: 1.5       # edge/server throughput ratio (for dynamic mode)
+  proactive:
+    type: included
+    max_n_beams: 32
+    max_beam_len: 8
+    max_branch_width: 16
+    max_budget: 32
+    confidence_threshold: -0.3
+    max_depth_reduction: 0
+    depth_reduction_mode: single
+    multi_child_limit: null
+    adaptive: true
+  additional_latency_ms: 0
+  max_new_tokens: 512
+  max_request_num: 256
+node:
+  localhost:
+  - device: cuda:0
