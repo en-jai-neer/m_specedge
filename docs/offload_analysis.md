@@ -109,6 +109,43 @@ Additional findings:
 - A proportion-based policy (e.g., "verify first 40% of tokens") could adapt to varying output lengths
 - Task-dependent: knowledge tasks (MMLU-Pro) may need higher 14B ratio
 
+## GSM8K Offload Sweep (greedy, temp=0, 50 samples)
+
+### Setup
+- Server: Qwen3-14B on A100-80GB, Edge: Qwen3-1.7B on A40
+- temperature=0 (greedy), max_new_tokens=512, adaptive=true
+- Average output length: 258 tokens (shorter than MATH-500's 375)
+
+### Results
+
+| min_tokens | 14B portion | Accuracy | Throughput |
+|-----------|------------|----------|------------|
+| 1.7B standalone | 0% | 72% (36/50) | - |
+| 3 | 4% | 74% (37/50) | 68.7 t/s |
+| 10 | 18% | 78% (39/50) | 65.3 t/s |
+| 20 | 38% | 74% (37/50) | 61.0 t/s |
+| **30** | **60%** | **90% (45/50)** | **57.2 t/s** |
+| ∞ (no offload) | 100% | 94% (47/50) | 49.7 t/s |
+
+### Accuracy by output length
+
+| Bucket | N | noOff | min=30 | min=20 | min=10 | min=3 |
+|--------|---|-------|--------|--------|--------|-------|
+| <200 | 11 | 100% | 100% | 82% | 91% | 73% |
+| 200-400 | 33 | 94% | 94% | 79% | 79% | 76% |
+| 400+ | 6 | 83% | 50% | 33% | 50% | 67% |
+| **Total** | **50** | **94%** | **90%** | **74%** | **78%** | **74%** |
+
+- min=30 covers ~60% of tokens with 14B → short/medium queries fully verified
+- 400+ queries still degrade (50-67%) regardless of min_tokens — long reasoning hard for 1.7B
+- Pattern matches MATH-500: accuracy jumps at min=30 when medium queries become fully 14B-verified
+
+### Comparison with Query-Level Routing
+
+![GSM8K Intra-Query vs Query-Level Offload](gsm8k_offload_comparison.png)
+
+At comparable 14B usage (~60%), intra-query offload (90%) matches or exceeds query-level routing (88%) — without requiring a separate routing classifier. The server-first probe approach naturally identifies "easy continuation" points within each query.
+
 ## Relationship to Adaptive Proactive
 
 Adaptive proactive and offloading address different latency regimes:
