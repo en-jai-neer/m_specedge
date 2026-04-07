@@ -130,11 +130,41 @@ RTT measured via `server_e2e_ms` field in gRPC response. EMA alpha=0.5, safety_m
 | **DR + Adaptive** | Tight RTT (RTT ≈ proactive) | DR gives +1 depth in same time | +8% stable region (no latency) |
 | **Larger proactive** | High latency (RTT >> proactive) | Deeper tree → better accept | +6.4% at RTT 100ms |
 
+## 7. Jetson Results (adaptive, log-fix)
+
+Jetson Orin ↔ A100-80GB (kingpin1) over CRNCH network. RTT ≈ 133ms, Jetson fwd ≈ 65ms/iter.
+
+| Config | DR % | Stable Depth | Pro % | Accept | Throughput |
+|--------|------|-------------|-------|--------|------------|
+| **Adaptive DR=0** | 0% | 2 | 30.8% | 4.34 | **13.8 t/s** |
+| Adaptive DR=1 thresh=-0.3 | 100% | 2 | 29.6% | 4.02 | 13.5 t/s |
+| Adaptive DR=1 thresh=-2.0 | 8.9% | 2 | 30.1% | 4.26 | 13.4 t/s |
+
+- Adaptive correctly auto-sized to depth=2 (pro ≈ 129ms < RTT 133ms)
+- DR doesn't help: Jetson fwd too expensive (65ms) for cached skip to enable depth+1
+- Proactive ratio already saturated at ~30% due to high Qwen3-1.7B/14B agreement
+- Network overhead: ~72ms (significant portion of RTT)
+
+---
+
+## 8. Summary
+
 ### When DR helps vs doesn't
 
 | Environment | DR effect | Why |
 |------------|-----------|-----|
-| No latency, RTT ≈ proactive | **Helps** (+3.6%) | Cached logits → proactive fits in RTT |
-| No latency + adaptive | **Helps** (+8% stable) | Same time → +1 depth |
-| High latency, RTT >> proactive | **Neutral or hurts** | Accept penalty > cached logits benefit (ample time anyway) |
+| No latency, RTT ≈ proactive, **fixed** | **Helps** (+3.6%) | Cached logits → proactive fits in RTT |
+| No latency + **adaptive** | Helps stable (+8%), neutral overall | Same time → +1 depth, but EMA adjusts |
+| High latency + adaptive | **Neutral or hurts** | Accept penalty > cached logits benefit |
+| Jetson + adaptive | **No effect** | fwd cost too high, depth stays same |
 | High accept tasks (>4.5) | **Hurts** (-2.7% MATH-500) | Accept penalty with no speed benefit |
+
+### Adaptive proactive across environments
+
+| Environment | RTT | Fwd cost | Stable Depth | Throughput |
+|------------|-----|---------|-------------|------------|
+| A100 same-node | 50ms | 15ms | 2 | 38.2 t/s |
+| A100 +25ms latency | 100ms | 15ms | 5-6 | 28.1 t/s |
+| Jetson ↔ A100 | 133ms | 65ms | 2 | 13.8 t/s |
+
+Adaptive correctly auto-sizes in all environments without config changes.
