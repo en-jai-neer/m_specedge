@@ -248,7 +248,9 @@ class SpecExecClient:
                     self._ema_alpha * draft_total
                     + (1 - self._ema_alpha) * SpecExecClient._shared_ema_draft_time
                 )
-            edge_fwd = draft_stats["forward_t"][0]
+            # Edge-only cost ≈ draft e2e / num_fwd_passes (includes overhead)
+            n_fwds = len(draft_stats["forward_t"])
+            edge_fwd = draft_t.elapsed / max(n_fwds, 1)
             if SpecExecClient._shared_ema_edge_fwd_cost is None:
                 SpecExecClient._shared_ema_edge_fwd_cost = edge_fwd
             else:
@@ -261,6 +263,17 @@ class SpecExecClient:
             fresh_token_ids, target_stats = await self._validate_tree(
                 req_idx, prefill, gap_tokens=gap_tokens
             )
+
+        # Accept rate EMA (for dynamic offload throughput comparison)
+        if (self._adaptive_proactive or self._dynamic_offload) and not prefill:
+            accept_count = float(fresh_token_ids.size(-1))
+            if SpecExecClient._shared_ema_accept_rate is None:
+                SpecExecClient._shared_ema_accept_rate = accept_count
+            else:
+                SpecExecClient._shared_ema_accept_rate = (
+                    self._ema_alpha * accept_count
+                    + (1 - self._ema_alpha) * SpecExecClient._shared_ema_accept_rate
+                )
 
         self._result_logger.log(
             {
@@ -778,15 +791,6 @@ class SpecExecClient:
                 SpecExecClient._shared_proactive_time_budget = (
                     SpecExecClient._shared_ema_server_rtt * self._safety_margin
                 )
-                # Accept rate EMA (for dynamic offload throughput comparison)
-                accept_count = float(fresh_token_ids.size(-1))
-                if SpecExecClient._shared_ema_accept_rate is None:
-                    SpecExecClient._shared_ema_accept_rate = accept_count
-                else:
-                    SpecExecClient._shared_ema_accept_rate = (
-                        self._ema_alpha * accept_count
-                        + (1 - self._ema_alpha) * SpecExecClient._shared_ema_accept_rate
-                    )
 
         with util.Timing(
             device=self._device, mode=self._target_time_mode
