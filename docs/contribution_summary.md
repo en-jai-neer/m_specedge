@@ -48,11 +48,11 @@ Edge-cloud speculative decoding (SpecEdge)은 환경에 따라 최적 설정이 
 
 ![Adaptive Throughput vs RTT](adaptive_throughput_vs_rtt.png)
 
-| 환경 | 자동 depth | Throughput | vs baseline |
-|------|----------|------------|-------------|
-| A100 same-node (RTT 50ms) | 2 | 38.2 t/s | **+4.9%** |
-| A100 +25ms latency (RTT 100ms) | 5-6 | 28.1 t/s | **manual의 98.6%** |
-| Jetson ↔ A100 (RTT 131ms) | 2 | 13.8 t/s | 자동 적응 |
+| 환경 | 자동 depth | Baseline (fixed pro=3) | Adaptive | 비교 |
+|------|----------|----------------------|----------|------|
+| A100 same-node (RTT 50ms) | 2 | 36.4 t/s | 38.2 t/s | **+4.9%** |
+| A100 +25ms latency (RTT 100ms) | 5-6 | 26.7 t/s | 28.1 t/s | **+5.2%** (manual 28.4의 98.6%) |
+| Jetson ↔ A100 (RTT 131ms) | 2 | - (첫 측정) | 13.8 t/s | 자동 적응 |
 
 **Config 변경 없이** 모든 환경에서 자동 적응. 7 step 내 수렴.
 
