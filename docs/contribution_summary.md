@@ -52,9 +52,9 @@ Edge-cloud speculative decoding (SpecEdge)은 환경에 따라 최적 설정이 
 |------|----------|----------------------|----------|------|
 | A100 same-node (RTT 50ms) | 2 | 36.4 t/s | 38.2 t/s | **+4.9%** |
 | A100 +25ms latency (RTT 100ms) | 5-6 | 26.7 t/s | 28.1 t/s | **+5.2%** (manual 28.4의 98.6%) |
-| Jetson ↔ A100 (RTT 131ms*) | 2 | - (첫 측정) | 13.8 t/s | 자동 적응 |
+| Jetson ↔ A100 (RTT ~65ms) | 2 | - (첫 측정) | 13.8 t/s | 자동 적응 |
 
-*Jetson RTT 131ms = server verify 61ms + communication overhead ~70ms. Network ping <1ms — overhead는 gRPC serialization on Jetson CPU.
+Note: Jetson 실제 RTT = server verify 61ms + gRPC overhead 3.5ms ≈ 65ms. Adaptive EMA가 133ms로 보이는 건 proactive(129ms)가 blocking해서. Adaptive가 depth=2로 줄인 건 올바른 동작 — proactive를 RTT에 맞추려 shrink.
 
 **Config 변경 없이** 모든 환경에서 자동 적응. 7 step 내 수렴.
 
