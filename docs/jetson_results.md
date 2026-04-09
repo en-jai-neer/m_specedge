@@ -3,7 +3,7 @@
 ## Setup
 
 - **Server**: Qwen3-14B on A100-80GB (kingpin1)
-- **Client (Jetson)**: Qwen3-1.7B on Jetson Orin (rudi1, CRNCH)
+- **Client (Jetson)**: Qwen3-1.7B on Jetson AGX Orin Developer Kit (rudi1/rudi3, CRNCH)
 - **Network**: CRNCH internal network (~70ms round-trip overhead)
 - **Dataset**: SpecBench (8 samples)
 - **Adaptive**: proactive.adaptive=true, max_beam_len=8 (upper bound)
