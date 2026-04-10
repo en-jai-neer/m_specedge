@@ -25,6 +25,15 @@
 - GPTQ INT8: faster fwd → faster cycles (lossless)
 - 0.6B GPTQ: even faster fwd + still reasonable accept (4.04) → best throughput
 
+**Adaptive DR experiments:**
+
+| Config | Quantize | Stable Depth | ProDraft | Accept | Throughput |
+|--------|----------|-------------|----------|--------|------------|
+| Adaptive DR=0 | FP16 | 2 | 129ms | 4.34 | 13.8 t/s |
+| Adaptive DR=1 thresh=-0.3 | FP16 | 2 | 99ms | 4.02 | 13.5 t/s |
+| Adaptive DR=1 thresh=-2.0 | FP16 | 2 | 97ms | 4.26 | 13.4 t/s |
+| Adaptive DR=0 | GPTQ INT8 | 2 | 106ms | 4.32 | 16.2 t/s |
+
 ### +25ms one-way artificial latency
 
 | Config | Quantize | Stable Depth | ProDraft | RTT (EMA) | Accept | Throughput |

@@ -163,7 +163,18 @@ Jetson Orin ↔ A100-80GB (kingpin1) over CRNCH network. RTT ≈ 133ms, Jetson f
 Also tested without latency (RTT ≈ 50ms):
 - Baseline: 39.7 t/s, Adaptive: 36.3 t/s (adaptive slightly slower due to EMA convergence)
 
-## 9. Summary
+## 9. A100+A40 Experiments (+50ms one-way latency, RTT ≈ 149ms)
+
+| Config | Accept | Throughput |
+|--------|--------|------------|
+| Baseline (fixed pro=3) | ? | ? (running) |
+| **Adaptive** | **4.78** | **21.9 t/s** |
+
+- additional_latency_ms=50 (one-way, bidirectional = RTT +100ms)
+- Actual RTT ≈ 149ms (server 46ms + network 3ms + latency 100ms)
+- Adaptive: proactive auto-expanded, accept=4.78
+
+## 10. Summary
 
 ### When DR helps vs doesn't
 
