@@ -11,14 +11,19 @@
 
 ## Results
 
-### No additional latency (real network only)
+### No additional latency (real network only, post-debug)
 
-| Config | Quantize | Stable Depth | ProDraft | RTT (EMA) | Accept | Throughput |
-|--------|----------|-------------|----------|-----------|--------|------------|
-| Adaptive DR=0 | FP16 | 2 | 129ms | 133ms | 4.34 | **13.8 t/s** |
-| Adaptive DR=1 thresh=-0.3 | FP16 | 2 | 99ms | 102ms | 4.02 | 13.5 t/s |
-| Adaptive DR=1 thresh=-2.0 | FP16 | 2 | 97ms | 102ms | 4.26 | 13.4 t/s |
-| **Adaptive DR=0** | **GPTQ Int8** | **2** | **106ms** | **110ms** | **4.32** | **16.2 t/s** |
+| Config | Model | Quantize | Accept | Throughput | vs Baseline |
+|--------|-------|----------|--------|------------|-------------|
+| **Baseline (fixed pro=3)** | 1.7B | FP16 | 3.22 | **13.9 t/s** | baseline |
+| Adaptive | 1.7B | FP16 | 4.34 | 13.8 t/s | ~0% |
+| Adaptive | 1.7B | GPTQ INT8 | 4.32 | 16.2 t/s | **+17%** |
+| **Adaptive** | **0.6B** | **GPTQ INT8** | **4.04** | **18.8 t/s** | **+35%** |
+
+- Baseline (fixed pro=3): proactive 3 fwd = 195ms >> RTT 65ms → heavy blocking, low accept
+- Adaptive auto-shrinks to depth=2 (128ms) → less blocking, higher accept
+- GPTQ INT8: faster fwd → faster cycles (lossless)
+- 0.6B GPTQ: even faster fwd + still reasonable accept (4.04) → best throughput
 
 ### +25ms one-way artificial latency
 
