@@ -568,9 +568,9 @@ class InferenceController:
             for i in range(n_gap - 1):
                 gap_attn[0, 0, i, : kv_offset + i + 1] = 1.0
 
-            # Single forward pass for all gap tokens
+            # Single forward pass for all gap tokens (use engine for KV cache)
             with torch.no_grad():
-                gap_logits = self._engine._model.forward(
+                gap_logits = self._engine.forward(
                     input_ids=gap_input,
                     position_ids=gap_positions,
                     cache_batch_indices=gap_cache_batch,
@@ -595,7 +595,7 @@ class InferenceController:
                 last_attn = torch.zeros(1, 1, 1, self._max_len, dtype=self._dtype, device=self._device)
                 last_attn[0, 0, 0, : kv_offset + n_gap] = 1.0
                 with torch.no_grad():
-                    last_logits = self._engine._model.forward(
+                    last_logits = self._engine.forward(
                         input_ids=last_input,
                         position_ids=last_pos,
                         cache_batch_indices=last_cache_batch,

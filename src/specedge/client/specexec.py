@@ -389,22 +389,27 @@ class SpecExecClient:
                     )
                     self._tree.prefix_len = self._tree.end
                     self._tree.status[: self._tree.prefix_len - 1] = self._tree.PROMPT
+                    self._tree.status[self._tree.prefix_len - 1] = self._tree.CANDIDATE
                     self._tree._init_attention_mask()
                     fresh_token_ids = gc.unsqueeze(0)
                 else:
                     fresh_token_ids = torch.tensor([], dtype=torch.long, device=self._device).unsqueeze(0)
                 # Skip normal tree processing — tree was drafted on wrong context
                 target_stats["num_accepted_tokens"] = fresh_token_ids.size(-1)
-                return fresh_token_ids, target_stats
+                return fresh_token_ids
             else:
                 self._logger.info("Gap verify: all %d tokens accepted", gt)
                 # All gap tokens confirmed by 14B — prefix is correct.
                 # Gap tokens already in _prefix_tokens from Phase A.
-                # Skip tree verify (tree wasn't grown this cycle).
-                # Return empty fresh_token_ids (no NEW tokens to add).
+                # Reset tree to valid Phase B start state (prefix-only
+                # with last token as CANDIDATE for next _grow_tree).
+                self._tree.end = self._tree.prefix_len
+                self._tree.status[: self._tree.prefix_len - 1] = self._tree.PROMPT
+                self._tree.status[self._tree.prefix_len - 1] = self._tree.CANDIDATE
+                self._tree._init_attention_mask()
                 fresh_token_ids = torch.tensor([], dtype=torch.long, device=self._device).unsqueeze(0)
                 target_stats["num_accepted_tokens"] = 0
-                return fresh_token_ids, target_stats
+                return fresh_token_ids
 
         # Accept rate EMA (for dynamic offload throughput comparison)
         if (self._adaptive_proactive or self._dynamic_offload) and not prefill:
@@ -831,8 +836,17 @@ class SpecExecClient:
             if target_parent_indices.numel() > 0:
                 input_token_map_bool[target_parent_indices] = True
 
-            # If no tree candidates but gap tokens exist, still proceed
-            # (gap-only verification after Phase A→B return with empty tree)
+            # Gap-only request: no tree candidates, just send gap tokens
+            # for server verification. Build minimal valid tree input.
+            if target_token_indices.numel() == 0 and gap_tokens is not None:
+                # Minimal input: just the last prefix token (parent of gap)
+                last_idx = self._tree.prefix_len - 1
+                input_token_map_bool[last_idx] = True
+                # Dummy target: last prefix token as both target and parent
+                target_token_indices = torch.tensor([last_idx], device=self._device)
+                target_parent_indices = torch.tensor(
+                    [max(0, last_idx - 1)], device=self._device
+                )
 
             # Ensure input (+ gap tokens if Phase B) doesn't exceed server limit.
             # Use expanded budget when gap tokens are in tree (rollback verify).
@@ -1009,6 +1023,29 @@ class SpecExecClient:
             # If gap tokens were prepended, strip them from selection
             if n_gap > 0:
                 selection = selection[n_gap:]
+
+            # Gap-only request: skip tree acceptance, return minimal result.
+            # Gap verify results are handled in _cycle after this returns.
+            if gap_tokens is not None and gap_total_returned > 0:
+                fresh_token_ids = torch.tensor([], dtype=torch.long, device=self._device)
+                stats = {
+                    "preprocess_t": preprocess_t.elapsed,
+                    "wait_t": 0.0,
+                    "postprocess_t": 0.0,
+                    "num_accepted_tokens": 0,
+                    "prefill": prefill_cnt,
+                    "previous_proactive": False,
+                    "proactive": False,
+                    "proactive_depth_reduction": 0,
+                    "proactive_actual_depth": 0,
+                    "proactive_time_budget": None,
+                    "ema_server_rtt": None,
+                    "server_e2e_ms": server_e2e_ms,
+                    "gap_accepted": gap_accepted,
+                    "gap_total": gap_total_returned,
+                    "gap_corrected": gap_corrected,
+                }
+                return fresh_token_ids, stats
 
             interim_t = torch.ones_like(self._tree.tokens[: self._tree.end])
             interim_t[input_token_map_bool] = selection
