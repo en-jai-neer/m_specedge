@@ -124,6 +124,8 @@ class SpecExecClient:
         # Phase A→B return (bidirectional switching)
         self._phase_allow_return = config.phase_allow_return
         self._phase_max_edge_tokens = config.phase_max_edge_tokens
+        self._returning_from_edge = False
+        self._pre_edge_prefix_len = 0
 
     def _verify_configs(self):
         if self._proactive_type not in ["included", "excluded", "disabled"]:
@@ -156,6 +158,7 @@ class SpecExecClient:
         self._in_edge_phase = False
         self._edge_phase_tokens = 0
         self._gap_token_ids = []
+        self._returning_from_edge = False
 
         while (
             self._prefix_tokens.numel()
@@ -221,7 +224,6 @@ class SpecExecClient:
                         "Server→Edge switch at step %d (%s)", step_idx, offload_reason,
                     )
                     _switched_to_edge = True
-                    self._pre_edge_prefix_len = self._tree.prefix_len
 
             # Phase A→B return: if edge phase exited after generating tokens.
             # gap_token_ids > 0 ensures we've actually been in edge phase
@@ -257,10 +259,15 @@ class SpecExecClient:
                 # Also rollback _prefix_tokens (Phase A appended n_gap tokens)
                 self._prefix_tokens = self._prefix_tokens[:, :-n_gap]
                 self._gap_token_ids = []
+                self._returning_from_edge = True
                 # Engine KV cache: edge 1.7B still has valid KV for gap
                 # positions. Server will verify via normal tree validation.
 
             if _switched_to_edge:
+                # Save prefix_len RIGHT BEFORE entering edge phase
+                # (after any reorder from previous step)
+                if not self._in_edge_phase and self._edge_phase_tokens == 0:
+                    self._pre_edge_prefix_len = self._tree.prefix_len
                 fresh_tokens = self._edge_only_cycle(req_idx, step_idx)
             else:
                 self._logger.debug(
@@ -308,16 +315,9 @@ class SpecExecClient:
         self._result_logger.log(req_summary)
 
     async def _cycle(self, req_idx: int, step_idx: int, prefill=False) -> torch.Tensor:
-        # Check if returning from Phase A with rollback.
-        # Gap tokens are already in tree as PROCESSED candidates (set in
-        # generate loop). Don't collect separately — they'll be verified
-        # by _validate_tree as part of the tree.
         gap_tokens = None
-        returning_from_edge = (
-            self._tree.end > self._tree.prefix_len
-            and self._tree.status[self._tree.prefix_len] == self._tree.PROCESSED
-            and not prefill
-        )
+        returning_from_edge = self._returning_from_edge
+        self._returning_from_edge = False
 
         if returning_from_edge:
             n_gap = self._tree.end - self._tree.prefix_len
