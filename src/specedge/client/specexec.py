@@ -339,7 +339,7 @@ class SpecExecClient:
         if not returning_from_edge:
             with util.Timing(device=self._device, mode="sync") as draft_t:
                 draft_stats = self._grow_tree(prefill)
-                draft_t_elapsed = draft_t.elapsed
+            draft_t_elapsed = draft_t.elapsed
         else:
             draft_t_elapsed = 0.0
 
