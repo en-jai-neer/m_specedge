@@ -260,8 +260,14 @@ class SpecExecClient:
                 self._prefix_tokens = self._prefix_tokens[:, :-n_gap]
                 self._gap_token_ids = []
                 self._returning_from_edge = True
-                # Engine KV cache: edge 1.7B still has valid KV for gap
-                # positions. Server will verify via normal tree validation.
+                # Rollback edge engine KV cache to pre-edge state.
+                # Gap positions have stale 1.7B KV — must be cleared so
+                # subsequent _grow_tree drafts use correct context.
+                pre = self._pre_edge_prefix_len
+                self._engine.gather(
+                    torch.arange(pre, device=self._device),
+                    torch.arange(pre, device=self._device),
+                )
 
             if _switched_to_edge:
                 # Save prefix_len RIGHT BEFORE entering edge phase

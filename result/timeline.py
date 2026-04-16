@@ -48,6 +48,7 @@ def build_client_timeline(entries):
 
         client_idx = entry.get("client_idx", 0)
 
+        phase = entry["target"].get("phase", "B")
         bars.append({
             "client_idx": client_idx,
             "step_idx": entry["step_idx"],
@@ -64,6 +65,7 @@ def build_client_timeline(entries):
             "accepted": entry.get("num_accepted_tokens", 0),
             "proactive_draft_dur": entry["target"].get("proactive_draft", 0),
             "server_e2e_ms": entry["target"].get("server_e2e_ms", 0),
+            "phase": phase,
         })
 
     return bars
@@ -156,7 +158,7 @@ def print_utilization(client_bars, server_bars):
     print(f"\n{'='*60}\n")
 
 
-def plot_timeline(client_bars, server_bars, num_steps=30):
+def plot_timeline(client_bars, server_bars, num_steps=30, start_ms=0):
     """Plot Gantt-chart style timeline of client draft/verify and server verify."""
     if not client_bars or not server_bars:
         print("No data to plot")
@@ -168,12 +170,18 @@ def plot_timeline(client_bars, server_bars, num_steps=30):
     # Get unique client indices
     client_indices = sorted(set(b["client_idx"] for b in client_bars))
 
-    # Limit number of steps per client for readability
+    # Filter by start_ms offset, then limit num_steps
     filtered_client_bars = []
     for idx in client_indices:
         bars_for_client = [b for b in client_bars if b["client_idx"] == idx]
+        if start_ms > 0:
+            bars_for_client = [b for b in bars_for_client
+                               if (b["draft_start"] - t_origin) >= start_ms]
         filtered_client_bars.extend(bars_for_client[:num_steps])
     client_bars = filtered_client_bars
+    # Also filter server bars by time range
+    if start_ms > 0:
+        server_bars = [b for b in server_bars if (b["start"] - t_origin) >= start_ms]
     server_bars = server_bars[:num_steps * len(client_indices)]
     num_clients = len(client_indices)
 
@@ -181,16 +189,29 @@ def plot_timeline(client_bars, server_bars, num_steps=30):
 
     # proactive_draft_dur already in bars from build_client_timeline
 
+    # Tag A→B return steps (first B after A)
+    prev_phase = {}
+    for bar in client_bars:
+        cid = bar["client_idx"]
+        if bar["phase"] == "B" and prev_phase.get(cid) == "A":
+            bar["is_return"] = True
+        else:
+            bar["is_return"] = False
+        prev_phase[cid] = bar["phase"]
+
     bar_height = 0.6
     colors = {
-        "draft": "#4CAF50",        # green
+        "draft": "#4CAF50",        # green — normal Phase B draft
         "draft_after_proactive": "#8BC34A",  # light green
+        "draft_edge": "#FF9800",   # orange — Phase A edge-only draft
+        "draft_return": "#F44336", # red — A→B return (server verify after edge)
         "preprocess": "#FF9800",   # orange
         "proactive_draft": "#AB47BC",  # purple
         "wait": "#BDBDBD",         # gray
         "network": "#FFE082",      # light yellow
         "postprocess": "#FF9800",  # orange
         "server": "#2196F3",       # blue
+        "server_return": "#E53935", # dark red — server verify on return
     }
 
     # Y positions: server at bottom, clients above
@@ -220,9 +241,10 @@ def plot_timeline(client_bars, server_bars, num_steps=30):
                     height=bar_height, color=colors["network"],
                     edgecolor="white", linewidth=0.5)
         # Server verify (centered)
+        srv_color = colors["server_return"] if bar.get("is_return") else colors["server"]
         ax.barh(y_server, server_verify_dur,
                 left=wait_start_rel + net_half,
-                height=bar_height, color=colors["server"],
+                height=bar_height, color=srv_color,
                 edgecolor="white", linewidth=0.5)
         # Network recv
         if net_half > 0.5:
@@ -234,45 +256,64 @@ def plot_timeline(client_bars, server_bars, num_steps=30):
     # Plot client bars
     for bar in client_bars:
         y = y_clients[bar["client_idx"]]
+        phase = bar.get("phase", "B")
+        is_return = bar.get("is_return", False)
 
-        # Draft
-        draft_color = colors["draft_after_proactive"] if bar["prev_proactive"] else colors["draft"]
-        ax.barh(y, bar["draft_end"] - bar["draft_start"],
-                left=bar["draft_start"] - t_origin,
-                height=bar_height, color=draft_color,
-                edgecolor="white", linewidth=0.5)
-
-        # Preprocess
-        ax.barh(y, bar["pre_end"] - bar["pre_start"],
-                left=bar["pre_start"] - t_origin,
-                height=bar_height, color=colors["preprocess"],
-                edgecolor="white", linewidth=0.5)
-
-        # Wait: split into proactive draft + pure wait
-        wait_start_rel = bar["wait_start"] - t_origin
-        wait_dur = bar["wait_end"] - bar["wait_start"]
-        proactive_dur = min(bar.get("proactive_draft_dur", 0), wait_dur)
-
-        if proactive_dur > 0:
-            # Proactive draft at start of wait
-            ax.barh(y, proactive_dur, left=wait_start_rel,
-                    height=bar_height, color=colors["proactive_draft"],
-                    edgecolor="white", linewidth=0.5)
-            # Remaining pure wait
-            ax.barh(y, wait_dur - proactive_dur,
-                    left=wait_start_rel + proactive_dur,
-                    height=bar_height, color=colors["wait"],
+        if phase == "A":
+            # Phase A: edge-only — just draft, no server
+            draft_dur = bar["draft_end"] - bar["draft_start"]
+            # For Phase A, the entire step is just draft (edge greedy)
+            # Use total e2e as the bar since draft_e2e may be the only timing
+            total_dur = bar["post_end"] - bar["draft_start"]
+            ax.barh(y, max(draft_dur, total_dur),
+                    left=bar["draft_start"] - t_origin,
+                    height=bar_height, color=colors["draft_edge"],
                     edgecolor="white", linewidth=0.5)
         else:
-            ax.barh(y, wait_dur, left=wait_start_rel,
-                    height=bar_height, color=colors["wait"],
+            # Phase B: normal or return
+            if is_return:
+                draft_color = colors["draft_return"]
+            elif bar["prev_proactive"]:
+                draft_color = colors["draft_after_proactive"]
+            else:
+                draft_color = colors["draft"]
+
+            # Draft
+            ax.barh(y, bar["draft_end"] - bar["draft_start"],
+                    left=bar["draft_start"] - t_origin,
+                    height=bar_height, color=draft_color,
                     edgecolor="white", linewidth=0.5)
 
-        # Postprocess
-        ax.barh(y, bar["post_end"] - bar["post_start"],
-                left=bar["post_start"] - t_origin,
-                height=bar_height, color=colors["postprocess"],
-                edgecolor="white", linewidth=0.5)
+            # Preprocess
+            ax.barh(y, bar["pre_end"] - bar["pre_start"],
+                    left=bar["pre_start"] - t_origin,
+                    height=bar_height, color=colors["preprocess"],
+                    edgecolor="white", linewidth=0.5)
+
+            # Wait: split into proactive draft + pure wait
+            wait_start_rel = bar["wait_start"] - t_origin
+            wait_dur = bar["wait_end"] - bar["wait_start"]
+            proactive_dur = min(bar.get("proactive_draft_dur", 0), wait_dur)
+
+            if proactive_dur > 0:
+                pro_color = colors["proactive_draft"]
+                ax.barh(y, proactive_dur, left=wait_start_rel,
+                        height=bar_height, color=pro_color,
+                        edgecolor="white", linewidth=0.5)
+                ax.barh(y, wait_dur - proactive_dur,
+                        left=wait_start_rel + proactive_dur,
+                        height=bar_height, color=colors["wait"],
+                        edgecolor="white", linewidth=0.5)
+            else:
+                ax.barh(y, wait_dur, left=wait_start_rel,
+                        height=bar_height, color=colors["wait"],
+                        edgecolor="white", linewidth=0.5)
+
+            # Postprocess
+            ax.barh(y, bar["post_end"] - bar["post_start"],
+                    left=bar["post_start"] - t_origin,
+                    height=bar_height, color=colors["postprocess"],
+                    edgecolor="white", linewidth=0.5)
 
     # Labels
     y_labels = ["Server Verify"]
@@ -286,13 +327,16 @@ def plot_timeline(client_bars, server_bars, num_steps=30):
 
     # Legend
     legend_patches = [
-        mpatches.Patch(color=colors["draft"], label="Draft"),
+        mpatches.Patch(color=colors["draft"], label="Draft (Phase B)"),
         mpatches.Patch(color=colors["draft_after_proactive"], label="Draft (after proactive)"),
-        mpatches.Patch(color=colors["proactive_draft"], label="Proactive draft (during wait)"),
+        mpatches.Patch(color=colors["draft_edge"], label="Edge-only (Phase A)"),
+        mpatches.Patch(color=colors["draft_return"], label="Draft (A→B return)"),
+        mpatches.Patch(color=colors["proactive_draft"], label="Proactive draft"),
         mpatches.Patch(color=colors["preprocess"], label="Pre/Post process"),
         mpatches.Patch(color=colors["wait"], label="Wait (RTT + Server)"),
         mpatches.Patch(color=colors["network"], label="Network Latency"),
         mpatches.Patch(color=colors["server"], label="Server Verify"),
+        mpatches.Patch(color=colors["server_return"], label="Server Verify (A→B return)"),
     ]
     ax.legend(handles=legend_patches, loc="upper right", fontsize=8)
 
@@ -315,6 +359,8 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--data", required=True, help="Path to result folder")
     parser.add_argument("-n", "--num-steps", type=int, default=30,
                         help="Number of steps to show (default: 30)")
+    parser.add_argument("-s", "--start-ms", type=float, default=0,
+                        help="Start time offset in ms (default: 0)")
     args = parser.parse_args()
 
     data_path = Path(args.data)
@@ -342,4 +388,5 @@ if __name__ == "__main__":
     server_bars = build_server_timeline(server_entries)
 
     print_utilization(client_bars, server_bars)
-    plot_timeline(client_bars, server_bars, num_steps=args.num_steps)
+    plot_timeline(client_bars, server_bars, num_steps=args.num_steps,
+                  start_ms=args.start_ms)
