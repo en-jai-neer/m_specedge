@@ -173,12 +173,17 @@ class SpecExecClient:
                 softmax_ok = cumul_avg >= self._phase_softmax_threshold
             else:
                 softmax_ok = self._last_draft_softmax >= self._phase_softmax_threshold
+            # Progressive early exit: after 80% of generation, force edge
+            generated_so_far = self._prefix_tokens.numel() - self._num_original_tokens
+            progress_ratio = generated_so_far / max(self._max_new_tokens, 1)
+            late_stage = progress_ratio >= 0.8
+
             if (
                 self._phase_switching
                 and not _switched_to_edge
                 and self._last_confidence >= self._phase_confidence_threshold
                 and step_idx >= self._phase_min_tokens
-                and softmax_ok
+                and (softmax_ok or late_stage)
             ):
                 should_offload = False
                 offload_reason = ""
@@ -216,6 +221,7 @@ class SpecExecClient:
                         "Server→Edge switch at step %d (%s)", step_idx, offload_reason,
                     )
                     _switched_to_edge = True
+                    self._pre_edge_prefix_len = self._tree.prefix_len
 
             # Phase A→B return: if edge phase exited after generating tokens.
             # gap_token_ids > 0 ensures we've actually been in edge phase
@@ -227,10 +233,32 @@ class SpecExecClient:
                 and len(self._gap_token_ids) > 0
             ):
                 _switched_to_edge = False
+                n_gap = len(self._gap_token_ids)
                 self._logger.info(
-                    "Edge→Server return at step %d (gap=%d tokens)",
-                    step_idx, len(self._gap_token_ids),
+                    "Edge→Server return at step %d (gap=%d tokens, rollback prefix %d→%d)",
+                    step_idx, n_gap,
+                    self._tree.prefix_len, self._pre_edge_prefix_len,
                 )
+                # Rollback: uncommit gap tokens from prefix → make them
+                # tree candidates so server can verify them (like spec decode
+                # draft). This prevents context pollution from wrong tokens.
+                self._logger.info(
+                    "Rollback: tree before: prefix=%d end=%d, rolling back to prefix=%d",
+                    self._tree.prefix_len, self._tree.end, self._pre_edge_prefix_len,
+                )
+                # Clean tree beyond pre-edge prefix: reset end to only include
+                # gap tokens from THIS Phase A (not leftover from previous cycles)
+                gap_end = self._pre_edge_prefix_len + n_gap
+                self._tree.end = gap_end
+                self._tree.prefix_len = self._pre_edge_prefix_len
+                self._tree.status[
+                    self._pre_edge_prefix_len : self._tree.end
+                ] = self._tree.PROCESSED
+                # Also rollback _prefix_tokens (Phase A appended n_gap tokens)
+                self._prefix_tokens = self._prefix_tokens[:, :-n_gap]
+                self._gap_token_ids = []
+                # Engine KV cache: edge 1.7B still has valid KV for gap
+                # positions. Server will verify via normal tree validation.
 
             if _switched_to_edge:
                 fresh_tokens = self._edge_only_cycle(req_idx, step_idx)
@@ -280,27 +308,44 @@ class SpecExecClient:
         self._result_logger.log(req_summary)
 
     async def _cycle(self, req_idx: int, step_idx: int, prefill=False) -> torch.Tensor:
-        # Collect gap tokens from Phase A (if returning from edge-only)
+        # Check if returning from Phase A with rollback.
+        # Gap tokens are already in tree as PROCESSED candidates (set in
+        # generate loop). Don't collect separately — they'll be verified
+        # by _validate_tree as part of the tree.
         gap_tokens = None
-        returning_from_edge = False
-        if self._gap_token_ids:
-            gap_tokens = torch.cat(self._gap_token_ids).to(self._device)
-            returning_from_edge = True
+        returning_from_edge = (
+            self._tree.end > self._tree.prefix_len
+            and self._tree.status[self._tree.prefix_len] == self._tree.PROCESSED
+            and not prefill
+        )
+
+        if returning_from_edge:
+            n_gap = self._tree.end - self._tree.prefix_len
             self._logger.info(
-                "Passing %d gap tokens for server KV catch-up", gap_tokens.numel(),
+                "A→B return: %d gap tokens in tree as candidates for verification",
+                n_gap,
             )
-            self._gap_token_ids = []
-            # Disable proactive for this cycle — tree is prefix-only after Phase A,
-            # so proactive depth should not reduce main tree beam length.
+            # Disable proactive for this cycle
             if self._proactive_client:
                 self._proactive_draft = False
+            # Skip _grow_tree — gap tokens ARE the draft (linear chain)
+            draft_stats = {"forward_t": []}
+            draft_t_elapsed = 0.0
+        else:
+            # Normal Phase B: grow speculation tree
+            if self._gap_token_ids:
+                self._gap_token_ids = []
 
-        with util.Timing(device=self._device, mode="sync") as draft_t:
-            draft_stats = self._grow_tree(prefill)
+        if not returning_from_edge:
+            with util.Timing(device=self._device, mode="sync") as draft_t:
+                draft_stats = self._grow_tree(prefill)
+                draft_t_elapsed = draft_t.elapsed
+        else:
+            draft_t_elapsed = 0.0
 
         # Update draft time + edge fwd cost EMAs for dynamic offload
         if self._dynamic_offload and not prefill and draft_stats["forward_t"]:
-            draft_total = draft_t.elapsed
+            draft_total = draft_t_elapsed
             if SpecExecClient._shared_ema_draft_time is None:
                 SpecExecClient._shared_ema_draft_time = draft_total
             else:
@@ -310,7 +355,7 @@ class SpecExecClient:
                 )
             # Edge-only cost ≈ draft e2e / num_fwd_passes (includes overhead)
             n_fwds = len(draft_stats["forward_t"])
-            edge_fwd = draft_t.elapsed / max(n_fwds, 1)
+            edge_fwd = draft_t_elapsed / max(n_fwds, 1)
             if SpecExecClient._shared_ema_edge_fwd_cost is None:
                 SpecExecClient._shared_ema_edge_fwd_cost = edge_fwd
             else:
@@ -342,7 +387,7 @@ class SpecExecClient:
                 "step_idx": step_idx,
                 "draft": {
                     "forward": draft_stats["forward_t"],
-                    "end_to_end": draft_t.elapsed,
+                    "end_to_end": draft_t_elapsed,
                 },
                 "target": {
                     "client_preprocess": target_stats["preprocess_t"],
@@ -752,10 +797,12 @@ class SpecExecClient:
             # If no tree candidates but gap tokens exist, still proceed
             # (gap-only verification after Phase A→B return with empty tree)
 
-            # Ensure input (+ gap tokens if Phase B) doesn't exceed server limit
+            # Ensure input (+ gap tokens if Phase B) doesn't exceed server limit.
+            # Use expanded budget when gap tokens are in tree (rollback verify).
             n_gap_reserved = gap_tokens.numel() if gap_tokens is not None else 0
             n_input = input_token_map_bool.sum().item()
-            if n_input + n_gap_reserved > self._max_n_beams + 1:
+            effective_budget = self._max_n_beams + 1 + self._phase_max_edge_tokens
+            if n_input + n_gap_reserved > effective_budget:
                 # Drop lowest-logprob non-prefix PROCESSED nodes to fit
                 excess = int(n_input + n_gap_reserved - (self._max_n_beams + 1))
                 non_prefix_processed = target_token_indices
@@ -781,6 +828,17 @@ class SpecExecClient:
             ].unsqueeze(0)
             cache_seq_indices = torch.where(input_token_map_bool)[0]
             attention_mask = self._tree.amask[..., cache_seq_indices, :]
+
+            self._logger.info(
+                "validate_tree: prefix=%d end=%d n_target=%d n_input=%d "
+                "input_shape=%s positions=%s parents=%s status_beyond_prefix=%s",
+                self._tree.prefix_len, self._tree.end,
+                target_token_indices.numel(), input_ids.size(-1),
+                list(input_ids.shape),
+                position_ids[0].tolist()[:15],
+                target_parent_indices.tolist()[:15],
+                self._tree.status[self._tree.prefix_len:self._tree.end].tolist()[:15],
+            )
 
         # Phase B entry: prepend gap tokens to verify input so server
         # processes gap + tree in a single forward pass (no separate prefill)
