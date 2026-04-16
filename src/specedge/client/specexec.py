@@ -126,6 +126,7 @@ class SpecExecClient:
         self._phase_max_edge_tokens = config.phase_max_edge_tokens
         self._returning_from_edge = False
         self._pre_edge_prefix_len = 0
+        self._pre_edge_prefix_tokens_len = 0
 
     def _verify_configs(self):
         if self._proactive_type not in ["included", "excluded", "disabled"]:
@@ -250,6 +251,7 @@ class SpecExecClient:
                 # (after any reorder from previous step)
                 if not self._in_edge_phase and self._edge_phase_tokens == 0:
                     self._pre_edge_prefix_len = self._tree.prefix_len
+                    self._pre_edge_prefix_tokens_len = self._prefix_tokens.size(-1)
                 fresh_tokens = self._edge_only_cycle(req_idx, step_idx)
             else:
                 self._logger.debug(
@@ -382,8 +384,8 @@ class SpecExecClient:
                     torch.arange(new_prefix, device=self._device),
                     torch.arange(new_prefix, device=self._device),
                 )
-                # Rollback _prefix_tokens
-                self._prefix_tokens = self._prefix_tokens[:, : self._num_original_tokens + new_prefix]
+                # Rollback _prefix_tokens: use saved size + accepted gap tokens
+                self._prefix_tokens = self._prefix_tokens[:, : self._pre_edge_prefix_tokens_len + ga]
                 # Add corrected token from 14B
                 if gc is not None:
                     self._tree.add(
@@ -399,12 +401,20 @@ class SpecExecClient:
                     fresh_token_ids = gc.unsqueeze(0)
                 else:
                     fresh_token_ids = torch.tensor([], dtype=torch.long, device=self._device).unsqueeze(0)
+                # Verify consistency
+                expected_pt = self._pre_edge_prefix_tokens_len + ga + (1 if gc is not None else 0)
+                actual_pt = self._prefix_tokens.size(-1)
                 self._logger.info(
                     "Gap rollback done: tree.prefix=%d, tree.end=%d, "
-                    "prefix_tokens=%d, fresh=%s",
+                    "prefix_tokens=%d (expected=%d, %s), "
+                    "pre_edge_tree=%d, pre_edge_pt=%d, accepted=%d, "
+                    "last_5_tokens=%s",
                     self._tree.prefix_len, self._tree.end,
-                    self._prefix_tokens.size(-1),
-                    fresh_token_ids.shape,
+                    actual_pt, expected_pt,
+                    "OK" if actual_pt == expected_pt else "MISMATCH!",
+                    self._pre_edge_prefix_len, self._pre_edge_prefix_tokens_len,
+                    ga,
+                    self._tree.tokens[max(0,self._tree.prefix_len-5):self._tree.prefix_len].tolist(),
                 )
                 # Skip normal tree processing — tree was drafted on wrong context
                 target_stats["num_accepted_tokens"] = fresh_token_ids.size(-1)
