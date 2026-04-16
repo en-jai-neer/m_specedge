@@ -644,69 +644,77 @@ class InferenceController:
                 kv_offset, kv_end,
             )
 
-        # Use actual tree size — engine.forward selects the best CUDA graph
-        max_actual = max(actual_n_beams_per_batch)
-        with util.Timing(device=self._device, mode="event") as forward_t:
-            logits = self._engine.forward(
-                input_ids=self._input_ids[:, :max_actual],
-                position_ids=self._position_ids[:, :max_actual],
-                cache_batch_indices=self._cache_batch_indices.view(
-                    self._batch_size, -1
-                )[:, :max_actual].flatten(),
-                cache_seq_indices=self._cache_seq_indices.view(
-                    self._batch_size, -1
-                )[:, :max_actual].flatten(),
-                attention_mask=self._attention_mask[:, :, :max_actual, :],
-            )
+        # For gap-only batches: skip tree forward entirely, save gap KV directly.
+        # For normal batches: run tree forward as usual.
+        gap_only = len(gap_verify_results) > 0 and all(
+            batch_idx in gap_verify_results for batch_idx in range(len(batch))
+        )
 
-        # Pad logits back for selection/reorder compatibility
-        if max_actual < self._max_n_beams:
-            pad_logits = torch.zeros(
-                (logits.shape[0], self._max_n_beams - max_actual, logits.shape[2]),
-                dtype=logits.dtype, device=logits.device,
-            )
-            logits = torch.cat([logits, pad_logits], dim=1)
+        if gap_only:
+            # All batches are gap-only — skip tree forward + reorder.
+            # Save gap-verified KV directly to per-client cache.
+            forward_elapsed = 0.0
+            for batch_idx, gap_info in gap_verify_results.items():
+                client_idx = self._client_indices[batch_idx].item()
+                if client_idx == -1:
+                    continue
+                n_accepted, n_gap, corrected_bytes, k_snap, v_snap = gap_info
+                kv_end = k_snap.size(2)
+                # Save gap KV directly (no tree forward corruption)
+                self.k_cache[:, client_idx, :, :kv_end, :].copy_(k_snap)
+                self.v_cache[:, client_idx, :, :kv_end, :].copy_(v_snap)
+                self.k_cache[:, client_idx, :, kv_end:, :].zero_()
+                self.v_cache[:, client_idx, :, kv_end:, :].zero_()
+                # Send dummy selection (client ignores it for gap requests)
+                dummy_sel = torch.zeros(1, dtype=torch.long, device=self._device)
+                resp_data = (
+                    util.encode(dummy_sel), len(prefill_indices), 0.0,
+                    n_accepted, n_gap, corrected_bytes,
+                )
+                self._resp_queue.put((resp_data, client_idx))
+                self._logger.info(
+                    "Gap-only: client=%d, saved KV 0:%d, skipped tree forward",
+                    client_idx, kv_end,
+                )
+        else:
+            # Normal tree forward
+            max_actual = max(actual_n_beams_per_batch)
+            with util.Timing(device=self._device, mode="event") as forward_t:
+                logits = self._engine.forward(
+                    input_ids=self._input_ids[:, :max_actual],
+                    position_ids=self._position_ids[:, :max_actual],
+                    cache_batch_indices=self._cache_batch_indices.view(
+                        self._batch_size, -1
+                    )[:, :max_actual].flatten(),
+                    cache_seq_indices=self._cache_seq_indices.view(
+                        self._batch_size, -1
+                    )[:, :max_actual].flatten(),
+                    attention_mask=self._attention_mask[:, :, :max_actual, :],
+                )
+            forward_elapsed = forward_t.elapsed
 
-        selection = util.sampler_from_logits(logits, temperature=self._temperature)
-        for batch_idx, client_idx in enumerate(self._client_indices):
-            if client_idx == -1:
-                continue
-            n = actual_n_beams_per_batch[batch_idx]
-            gap_info = gap_verify_results.get(batch_idx)
-            resp_data = (
-                util.encode(selection[batch_idx, :n]),
-                len(prefill_indices),
-                forward_t.elapsed,
-            )
-            if gap_info:
-                # gap_info = (n_accepted, n_gap, corrected_bytes, k_snapshot, v_snapshot)
-                resp_data = resp_data + (gap_info[0], gap_info[1], gap_info[2])
-            self._resp_queue.put((resp_data, client_idx.item()))
+            if max_actual < self._max_n_beams:
+                pad_logits = torch.zeros(
+                    (logits.shape[0], self._max_n_beams - max_actual, logits.shape[2]),
+                    dtype=logits.dtype, device=logits.device,
+                )
+                logits = torch.cat([logits, pad_logits], dim=1)
 
-        self._reorder_kv_cache(selection=selection)
+            selection = util.sampler_from_logits(logits, temperature=self._temperature)
+            for batch_idx, client_idx in enumerate(self._client_indices):
+                if client_idx == -1:
+                    continue
+                n = actual_n_beams_per_batch[batch_idx]
+                resp_data = (
+                    util.encode(selection[batch_idx, :n]),
+                    len(prefill_indices),
+                    forward_elapsed,
+                )
+                self._resp_queue.put((resp_data, client_idx.item()))
 
-        # Fix per-client KV for gap-verify batches: restore from snapshot
-        # taken BEFORE tree forward (which corrupts engine KV).
-        for batch_idx, gap_info in gap_verify_results.items():
-            client_idx = self._client_indices[batch_idx].item()
-            if client_idx == -1:
-                continue
-            # gap_info = (n_accepted, n_gap, corrected_bytes, k_snapshot, v_snapshot)
-            k_snap = gap_info[3]
-            v_snap = gap_info[4]
-            new_end = k_snap.size(2)  # kv_end from snapshot shape
-            # Restore from snapshot (clean state, pre-tree-forward)
-            self.k_cache[:, client_idx, :, :new_end, :].copy_(k_snap)
-            self.v_cache[:, client_idx, :, :new_end, :].copy_(v_snap)
-            self.k_cache[:, client_idx, :, new_end:, :].zero_()
-            self.v_cache[:, client_idx, :, new_end:, :].zero_()
-            self._logger.info(
-                "Gap KV restore: client=%d from snapshot, positions 0:%d, "
-                "next request should start from offset=%d",
-                client_idx, new_end, new_end,
-            )
+            self._reorder_kv_cache(selection=selection)
 
-        return forward_t.elapsed, prefill_indices
+        return forward_elapsed, prefill_indices
 
     def _check_batch_condition(self):
         match self._batch_type:

@@ -65,8 +65,14 @@ class GrpcClientController:
                 dtype=torch.long, shape=1,
             )
 
+        # For gap-only requests, selection is dummy (size 1) — skip decode
+        if resp.gap_total > 0:
+            selection = torch.zeros(input_ids.size(-1), dtype=torch.long, device=self._device)
+        else:
+            selection = decode(resp.selection, device=self._device, dtype=torch.long, shape=input_ids.size(-1))
+
         return (
-            decode(resp.selection, device=self._device, dtype=torch.long, shape=input_ids.size(-1)),
+            selection,
             resp.prefill,
             resp.server_e2e_ms,
             resp.gap_accepted,
