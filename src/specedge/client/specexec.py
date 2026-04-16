@@ -236,7 +236,11 @@ class SpecExecClient:
                     "Speculative Decoding phase: req_idx=%d, step_idx=%d",
                     req_idx, step_idx,
                 )
-                fresh_tokens = await self._cycle(req_idx, step_idx)
+                # After A→B return, run as prefill to re-init tree + server KV
+                _use_prefill = (len(self._gap_token_ids) > 0)
+                fresh_tokens = await self._cycle(
+                    req_idx, step_idx, prefill=_use_prefill,
+                )
 
             eos_positions = (fresh_tokens == self._tokenizer.eos_token_id).nonzero()
             if eos_positions.numel() > 0:
@@ -279,8 +283,10 @@ class SpecExecClient:
     async def _cycle(self, req_idx: int, step_idx: int, prefill=False) -> torch.Tensor:
         # Collect gap tokens from Phase A (if returning from edge-only)
         gap_tokens = None
+        returning_from_edge = False
         if self._gap_token_ids:
             gap_tokens = torch.cat(self._gap_token_ids).to(self._device)
+            returning_from_edge = True
             self._logger.info(
                 "Passing %d gap tokens for server KV catch-up", gap_tokens.numel(),
             )
@@ -737,7 +743,11 @@ class SpecExecClient:
             ]
 
             input_token_map_bool = target_token_map_bool.clone()
-            input_token_map_bool[target_parent_indices] = True
+            if target_parent_indices.numel() > 0:
+                input_token_map_bool[target_parent_indices] = True
+
+            # If no tree candidates but gap tokens exist, still proceed
+            # (gap-only verification after Phase A→B return with empty tree)
 
             # Ensure input (+ gap tokens if Phase B) doesn't exceed server limit
             n_gap_reserved = gap_tokens.numel() if gap_tokens is not None else 0
