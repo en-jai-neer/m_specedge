@@ -69,6 +69,8 @@ def main(config_file: str):
     phase_switching = config["client"].get("phase_switching", False)
     phase_confidence_threshold = config["client"].get("phase_confidence_threshold", 0.8)
     phase_min_tokens = config["client"].get("phase_min_tokens", 4)
+    phase_softmax_threshold = config["client"].get("phase_softmax_threshold", "null")
+    softmax_cumulative = config["client"].get("softmax_cumulative", False)
 
     proactive_confidence_threshold = config["client"]["proactive"].get("confidence_threshold", "null")
     proactive_max_depth_reduction = config["client"]["proactive"].get("max_depth_reduction", "null")
@@ -77,6 +79,8 @@ def main(config_file: str):
     adaptive_proactive = config["client"]["proactive"].get("adaptive", False)
     dynamic_offload = config["client"].get("dynamic_offload", False)
     offload_threshold = config["client"].get("offload_threshold", 1.5)
+    phase_allow_return = config["client"].get("phase_allow_return", False)
+    phase_max_edge_tokens = config["client"].get("phase_max_edge_tokens", 0)
 
     logger.debug("proactive_type: %s", proactive_type)
     logger.debug("proactive_max_n_beams: %s", proactive_max_n_beams)
@@ -126,6 +130,8 @@ def main(config_file: str):
                 "SPECEDGE_PHASE_SWITCHING": str(phase_switching),
                 "SPECEDGE_PHASE_CONFIDENCE_THRESHOLD": str(phase_confidence_threshold),
                 "SPECEDGE_PHASE_MIN_TOKENS": str(phase_min_tokens),
+                "SPECEDGE_PHASE_SOFTMAX_THRESHOLD": str(phase_softmax_threshold),
+                "SPECEDGE_SOFTMAX_CUMULATIVE": str(softmax_cumulative),
                 "SPECEDGE_PROACTIVE_CONFIDENCE_THRESHOLD": proactive_confidence_threshold,
                 "SPECEDGE_PROACTIVE_MAX_DEPTH_REDUCTION": proactive_max_depth_reduction,
                 "SPECEDGE_PROACTIVE_DEPTH_REDUCTION_MODE": proactive_depth_reduction_mode,
@@ -133,6 +139,8 @@ def main(config_file: str):
                 "SPECEDGE_ADAPTIVE_PROACTIVE": str(adaptive_proactive),
                 "SPECEDGE_DYNAMIC_OFFLOAD": str(dynamic_offload),
                 "SPECEDGE_OFFLOAD_THRESHOLD": str(offload_threshold),
+                "SPECEDGE_PHASE_ALLOW_RETURN": str(phase_allow_return),
+                "SPECEDGE_PHASE_MAX_EDGE_TOKENS": str(phase_max_edge_tokens),
                 "SPECEDGE_MAX_NEW_TOKENS": max_new_tokens,
                 "SPECEDGE_MAX_REQUEST_NUM": max_request_num,
                 "SPECEDGE_REQ_OFFSET": req_offset,

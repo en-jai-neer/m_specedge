@@ -108,10 +108,22 @@ class SpecExecClient:
         self._edge_phase_tokens = 0
         self._gap_token_ids = []  # tokens generated in edge phase (for server KV catch-up)
         self._last_confidence = 0.0  # confidence from previous step (no extra forward)
+        self._last_draft_softmax = 0.0  # draft model's avg softmax top-1
+        self._last_draft_entropy = 0.0
+        self._last_draft_margin = 0.0
+        self._last_draft_std = 0.0
+        self._cumul_draft_softmax_sum = 0.0  # cumulative softmax sum across steps
+        self._cumul_draft_softmax_cnt = 0    # cumulative step count
+        self._phase_softmax_threshold = config.phase_softmax_threshold
+        self._softmax_cumulative = config.softmax_cumulative
 
         # Dynamic offload
         self._dynamic_offload = config.dynamic_offload
         self._offload_threshold = config.offload_threshold
+
+        # Phase A→B return (bidirectional switching)
+        self._phase_allow_return = config.phase_allow_return
+        self._phase_max_edge_tokens = config.phase_max_edge_tokens
 
     def _verify_configs(self):
         if self._proactive_type not in ["included", "excluded", "disabled"]:
@@ -138,6 +150,9 @@ class SpecExecClient:
         # speculative decoding phase
         # Track accept rate for server→edge transition
         _switched_to_edge = False
+        # Reset cumulative softmax per query
+        self._cumul_draft_softmax_sum = 0.0
+        self._cumul_draft_softmax_cnt = 0
 
         while (
             self._prefix_tokens.numel()
@@ -146,11 +161,21 @@ class SpecExecClient:
         ):
             # Server→Edge transition: after sufficient server-verified tokens,
             # switch to edge-only if generation is stable
+            # Softmax gate: skip offload check if draft model's softmax
+            # confidence is below threshold (draft model is uncertain)
+            if self._phase_softmax_threshold is None:
+                softmax_ok = True
+            elif self._softmax_cumulative and self._cumul_draft_softmax_cnt > 0:
+                cumul_avg = self._cumul_draft_softmax_sum / self._cumul_draft_softmax_cnt
+                softmax_ok = cumul_avg >= self._phase_softmax_threshold
+            else:
+                softmax_ok = self._last_draft_softmax >= self._phase_softmax_threshold
             if (
                 self._phase_switching
                 and not _switched_to_edge
                 and self._last_confidence >= self._phase_confidence_threshold
                 and step_idx >= self._phase_min_tokens
+                and softmax_ok
             ):
                 should_offload = False
                 offload_reason = ""
@@ -174,14 +199,32 @@ class SpecExecClient:
                                 f"draft={ema_draft:.1f}ms, fwd={ema_edge:.1f}ms)"
                             )
                 else:
+                    cumul_avg = (self._cumul_draft_softmax_sum / self._cumul_draft_softmax_cnt
+                                 if self._cumul_draft_softmax_cnt > 0 else 0.0)
                     should_offload = True
-                    offload_reason = f"fixed: confidence={self._last_confidence:.3f}"
+                    offload_reason = (
+                        f"fixed: confidence={self._last_confidence:.3f}, "
+                        f"softmax={self._last_draft_softmax:.3f}, "
+                        f"cumul_avg={cumul_avg:.3f}"
+                    )
 
                 if should_offload:
                     self._logger.info(
                         "Server→Edge switch at step %d (%s)", step_idx, offload_reason,
                     )
                     _switched_to_edge = True
+
+            # Phase A→B return: if edge phase exited, return to server
+            if (
+                _switched_to_edge
+                and self._phase_allow_return
+                and not self._in_edge_phase
+            ):
+                _switched_to_edge = False
+                self._logger.info(
+                    "Edge→Server return at step %d (gap=%d tokens)",
+                    step_idx, len(self._gap_token_ids),
+                )
 
             if _switched_to_edge:
                 fresh_tokens = self._edge_only_cycle(req_idx, step_idx)
@@ -231,9 +274,14 @@ class SpecExecClient:
         self._result_logger.log(req_summary)
 
     async def _cycle(self, req_idx: int, step_idx: int, prefill=False) -> torch.Tensor:
-        # Note: Server→Edge phase switching is handled in generate() loop.
-        # The old Edge→Server switching code is disabled.
+        # Collect gap tokens from Phase A (if returning from edge-only)
         gap_tokens = None
+        if self._gap_token_ids:
+            gap_tokens = torch.stack(self._gap_token_ids).to(self._device)
+            self._logger.info(
+                "Passing %d gap tokens for server KV catch-up", gap_tokens.numel(),
+            )
+            self._gap_token_ids = []
 
         with util.Timing(device=self._device, mode="sync") as draft_t:
             draft_stats = self._grow_tree(prefill)
@@ -301,6 +349,12 @@ class SpecExecClient:
                     "ema_draft_time": SpecExecClient._shared_ema_draft_time,
                     "ema_edge_fwd_cost": SpecExecClient._shared_ema_edge_fwd_cost,
                     "server_e2e_ms": target_stats["server_e2e_ms"],
+                    "draft_softmax": self._last_draft_softmax,
+                    "draft_entropy": self._last_draft_entropy,
+                    "draft_margin": self._last_draft_margin,
+                    "draft_std": self._last_draft_std,
+                    "draft_softmax_cumul": (self._cumul_draft_softmax_sum / self._cumul_draft_softmax_cnt
+                                            if self._cumul_draft_softmax_cnt > 0 else 0.0),
                     "phase": "B",
                 },
                 "num_accepted_tokens": target_stats["num_accepted_tokens"],
@@ -367,12 +421,29 @@ class SpecExecClient:
         self._gap_token_ids.append(next_token)
 
         # Check if we should exit edge phase
+        should_exit = False
+        exit_reason = ""
         if self._last_confidence < self._phase_confidence_threshold and \
            self._edge_phase_tokens >= self._phase_min_tokens:
-            self._logger.debug(
-                "Phase A→B: confidence %.3f < threshold %.3f after %d tokens",
-                self._last_confidence, self._phase_confidence_threshold,
-                self._edge_phase_tokens,
+            should_exit = True
+            exit_reason = (
+                f"confidence {self._last_confidence:.3f} < "
+                f"threshold {self._phase_confidence_threshold:.3f}"
+            )
+        elif (
+            self._phase_max_edge_tokens > 0
+            and self._edge_phase_tokens >= self._phase_max_edge_tokens
+        ):
+            should_exit = True
+            exit_reason = (
+                f"max edge tokens reached ({self._edge_phase_tokens}/"
+                f"{self._phase_max_edge_tokens})"
+            )
+
+        if should_exit:
+            self._logger.info(
+                "Phase A→B: %s after %d tokens",
+                exit_reason, self._edge_phase_tokens,
             )
             self._in_edge_phase = False
             self._edge_phase_tokens = 0
@@ -408,6 +479,12 @@ class SpecExecClient:
 
         # draft forward times
         draft_forward_times = []
+        # Track draft model's logit statistics per forward pass
+        _draft_softmax_top1_sum = 0.0
+        _draft_entropy_sum = 0.0
+        _draft_margin_sum = 0.0
+        _draft_std_sum = 0.0
+        _draft_stats_cnt = 0
 
         max_beam_len = self._max_beam_len
         if self._proactive_type == "included" and self._proactive_draft:
@@ -431,6 +508,17 @@ class SpecExecClient:
             prefill = False
 
             draft_forward_times.append(draft_forward_t)
+
+            # Track logit statistics (always collect for analysis)
+            if True:
+                with torch.no_grad():
+                    probs = torch.softmax(logits, dim=-1)  # [n_beams, vocab]
+                    top2 = probs.topk(2, dim=-1)
+                    _draft_softmax_top1_sum += top2.values[:, 0].mean().item()
+                    _draft_margin_sum += (top2.values[:, 0] - top2.values[:, 1]).mean().item()
+                    _draft_entropy_sum += -(probs * probs.log().clamp(min=-100)).sum(dim=-1).mean().item()
+                    _draft_std_sum += logits.std(dim=-1).mean().item()
+                    _draft_stats_cnt += 1
 
             (
                 next_beam_ids,
@@ -468,6 +556,15 @@ class SpecExecClient:
         if self._tree.end - self._tree.prefix_len >= self._max_budget:
             self._logger.debug("Trimming tree")
             self._trim_by_budget()
+
+        # Update draft logit statistics
+        if _draft_stats_cnt > 0:
+            self._last_draft_softmax = _draft_softmax_top1_sum / _draft_stats_cnt
+            self._last_draft_entropy = _draft_entropy_sum / _draft_stats_cnt
+            self._last_draft_margin = _draft_margin_sum / _draft_stats_cnt
+            self._last_draft_std = _draft_std_sum / _draft_stats_cnt
+            self._cumul_draft_softmax_sum += self._last_draft_softmax
+            self._cumul_draft_softmax_cnt += 1
 
         return {"forward_t": draft_forward_times}
 

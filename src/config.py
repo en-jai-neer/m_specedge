@@ -151,6 +151,27 @@ class SpecEdgeClientConfig(metaclass=_ConfigMeta):
             )
         except ValueError:
             cls.phase_min_tokens = 4
+        try:
+            val = cls._from_env("SPECEDGE_PHASE_SOFTMAX_THRESHOLD")
+            cls.phase_softmax_threshold = None if val in ("null", "None") else float(val)
+        except ValueError:
+            cls.phase_softmax_threshold = None
+        cls.softmax_cumulative = (
+            cls._from_env("SPECEDGE_SOFTMAX_CUMULATIVE") == "True"
+            if "SPECEDGE_SOFTMAX_CUMULATIVE" in os.environ
+            else False
+        )
+        cls.phase_allow_return = (
+            cls._from_env("SPECEDGE_PHASE_ALLOW_RETURN") == "True"
+            if "SPECEDGE_PHASE_ALLOW_RETURN" in os.environ
+            else False
+        )
+        try:
+            cls.phase_max_edge_tokens = int(
+                cls._from_env("SPECEDGE_PHASE_MAX_EDGE_TOKENS")
+            )
+        except ValueError:
+            cls.phase_max_edge_tokens = 0
 
         try:
             cls.proactive_depth_reduction_mode = cls._from_env(

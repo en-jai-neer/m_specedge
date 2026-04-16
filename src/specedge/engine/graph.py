@@ -232,9 +232,11 @@ class BatchGraphEngine:
         self._dtype = self._model.dtype
         self._config = self._model.config
 
+        # Allocate KV cache large enough for gap token EXTEND (max gap=20)
+        self._gap_headroom = 20
         self._past_key_values = KVCache(
             config=self._config,
-            max_n_beams=self._max_n_beams,
+            max_n_beams=self._max_n_beams + self._gap_headroom,
             max_len=self.max_len,
             device=self._device,
             dtype=self._dtype,
@@ -313,6 +315,12 @@ class BatchGraphEngine:
             beam_sizes.add(n)
             n = (n + 1) // 2
         beam_sizes.add(self._max_n_beams)
+
+        # Additional sizes for gap token EXTEND (Phase A→B return).
+        # When edge returns to server, gap tokens are prepended to the
+        # verification tree, requiring a larger graph.
+        for gap in [10, 20]:
+            beam_sizes.add(self._max_n_beams + gap)
 
         for num_beams in sorted(beam_sizes):
             self._logger.info("Capturing graph for beam_size=%d", num_beams)

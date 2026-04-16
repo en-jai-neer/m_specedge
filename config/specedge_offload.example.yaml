@@ -34,6 +34,9 @@ client:
   phase_switching: true        # enable server-first probe offloading
   phase_confidence_threshold: 0.99  # switch when accept = 5/5
   phase_min_tokens: 30         # verify first 30 steps with 14B (sweet spot)
+  phase_softmax_threshold: null  # draft model softmax top-1 gate (null=disabled, e.g. 0.8)
+  phase_allow_return: false    # true = allow Phase A→B return (bidirectional switching)
+  phase_max_edge_tokens: 0     # max tokens in Phase A before forced return (0=unlimited)
   dynamic_offload: false       # true = RTT-based offload decision
   offload_threshold: 1.5       # edge/server throughput ratio (for dynamic mode)
   proactive:
