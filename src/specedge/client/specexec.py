@@ -361,8 +361,13 @@ class SpecExecClient:
                 # Diverge: discard tokens after diverge point
                 n_discard = gt - ga
                 self._logger.info(
-                    "Gap diverge: accepted %d/%d, discarding %d tokens, corrected=%s",
+                    "Gap diverge: accepted %d/%d, discarding %d tokens, corrected=%s, "
+                    "pre_edge=%d, new_prefix=%d, tree.prefix=%d, tree.end=%d, "
+                    "prefix_tokens=%d",
                     ga, gt, n_discard, gc,
+                    self._pre_edge_prefix_len, self._pre_edge_prefix_len + ga,
+                    self._tree.prefix_len, self._tree.end,
+                    self._prefix_tokens.size(-1),
                 )
                 # Rollback prefix: keep pre_edge + ga tokens, discard rest
                 pre = self._pre_edge_prefix_len
@@ -394,6 +399,13 @@ class SpecExecClient:
                     fresh_token_ids = gc.unsqueeze(0)
                 else:
                     fresh_token_ids = torch.tensor([], dtype=torch.long, device=self._device).unsqueeze(0)
+                self._logger.info(
+                    "Gap rollback done: tree.prefix=%d, tree.end=%d, "
+                    "prefix_tokens=%d, fresh=%s",
+                    self._tree.prefix_len, self._tree.end,
+                    self._prefix_tokens.size(-1),
+                    fresh_token_ids.shape,
+                )
                 # Skip normal tree processing — tree was drafted on wrong context
                 target_stats["num_accepted_tokens"] = fresh_token_ids.size(-1)
                 return fresh_token_ids
@@ -882,13 +894,14 @@ class SpecExecClient:
 
             self._logger.info(
                 "validate_tree: prefix=%d end=%d n_target=%d n_input=%d "
-                "input_shape=%s positions=%s parents=%s status_beyond_prefix=%s",
+                "input_shape=%s cache_seq=%s positions=%s parents=%s gap=%s",
                 self._tree.prefix_len, self._tree.end,
                 target_token_indices.numel(), input_ids.size(-1),
                 list(input_ids.shape),
+                cache_seq_indices.tolist()[:15],
                 position_ids[0].tolist()[:15],
                 target_parent_indices.tolist()[:15],
-                self._tree.status[self._tree.prefix_len:self._tree.end].tolist()[:15],
+                gap_tokens.numel() if gap_tokens is not None else 0,
             )
 
         # Phase B entry: prepend gap tokens to verify input so server

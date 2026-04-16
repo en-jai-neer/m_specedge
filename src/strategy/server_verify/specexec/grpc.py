@@ -482,6 +482,16 @@ class InferenceController:
             position_ids = util.decode(req.position_ids, self._device, torch.long, (-1,))
             parent_indices = util.decode(req.parent_indices, self._device, torch.long, (-1,))
             cache_seq_indices = util.decode(req.cache_seq_indices, self._device, torch.long, (-1,))
+
+            has_gap = req.gap_token_ids and len(req.gap_token_ids) > 0
+            self._logger.info(
+                "Server recv: client=%d n_beams=%d cache_seq[0]=%d "
+                "pos[0]=%d prefill=%s gap=%s",
+                client_idx,
+                input_ids.size(0), cache_seq_indices[0].item(),
+                position_ids[0].item(), req.prefill,
+                len(req.gap_token_ids) if has_gap else 0,
+            )
             attention_mask = util.decode(
                 req.attention_mask, self._device, self._dtype, (1, -1, self._max_len)
             )
@@ -629,8 +639,11 @@ class InferenceController:
             )
 
             self._logger.info(
-                "Gap verify: client=%d, gap=%d, accepted=%d, corrected=%d, kv_end=%d",
-                client_idx, n_gap, n_accepted, corrected_id, kv_end,
+                "Gap verify: client=%d, gap=%d, accepted=%d, corrected=%d, "
+                "kv_offset=%d, kv_end=%d, cache_seq_0=%d",
+                client_idx, n_gap, n_accepted, corrected_id,
+                kv_offset, kv_end,
+                self._cache_seq_indices[batch_idx, 0].item(),
             )
 
         # Use actual tree size — engine.forward selects the best CUDA graph
@@ -690,8 +703,9 @@ class InferenceController:
             self.k_cache[:, client_idx, :, new_end:, :].zero_()
             self.v_cache[:, client_idx, :, new_end:, :].zero_()
             self._logger.info(
-                "Gap KV restore: client=%d from snapshot, positions 0:%d",
-                client_idx, new_end,
+                "Gap KV restore: client=%d from snapshot, positions 0:%d, "
+                "next request should start from offset=%d",
+                client_idx, new_end, new_end,
             )
 
         return forward_t.elapsed, prefill_indices
