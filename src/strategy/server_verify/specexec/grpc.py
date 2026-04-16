@@ -568,39 +568,49 @@ class InferenceController:
             # Positions start at gap_start-1 (prefix token position)
             n_actual_gap = n_gap - 1  # exclude prefix token
             kv_offset = req.gap_start_position - 1  # prefix token position
-            gap_input = gap_ids[:-1].unsqueeze(0)  # [1, N-1]: prefix + gap[:-1]
-            n_fwd = gap_input.size(-1)
-            gap_positions = torch.arange(
-                kv_offset, kv_offset + n_fwd, device=self._device
-            ).unsqueeze(0)
-            gap_cache_seq = torch.arange(
-                kv_offset, kv_offset + n_fwd, device=self._device
-            )
-            gap_cache_batch = torch.full_like(gap_cache_seq, batch_idx)
-            gap_attn = torch.zeros(
-                1, 1, n_fwd, self._max_len, dtype=self._dtype, device=self._device
-            )
-            for i in range(n_fwd):
-                gap_attn[0, 0, i, : kv_offset + i + 1] = 1.0
+
+            # Forward gap tokens in chunks if larger than max graph size
+            max_chunk = self._max_n_beams
+            all_gap_input = gap_ids[:-1]  # prefix + gap[:-1]
+            n_fwd = all_gap_input.size(0)
 
             self._logger.info(
-                "Gap fwd: client=%d, n_gap=%d (actual=%d), kv_offset=%d, "
-                "positions=%s, input_tokens=%s, target_tokens=%s",
-                client_idx, n_gap, n_actual_gap, kv_offset,
-                gap_positions[0].tolist(),
-                gap_ids[:-1].tolist(),
-                gap_ids[1:].tolist(),
+                "Gap fwd: client=%d, n_gap=%d (actual=%d), kv_offset=%d, n_fwd=%d",
+                client_idx, n_gap, n_actual_gap, kv_offset, n_fwd,
             )
 
-            # Single forward pass for all gap tokens (use engine for KV cache)
-            with torch.no_grad():
-                gap_logits = self._engine.forward(
-                    input_ids=gap_input,
-                    position_ids=gap_positions,
-                    cache_batch_indices=gap_cache_batch,
-                    cache_seq_indices=gap_cache_seq,
-                    attention_mask=gap_attn,
-                )  # [1, K-1, vocab]
+            # Chunked forward
+            all_logits = []
+            for chunk_start in range(0, n_fwd, max_chunk):
+                chunk_end = min(chunk_start + max_chunk, n_fwd)
+                chunk_input = all_gap_input[chunk_start:chunk_end].unsqueeze(0)
+                chunk_size = chunk_end - chunk_start
+                chunk_offset = kv_offset + chunk_start
+
+                chunk_positions = torch.arange(
+                    chunk_offset, chunk_offset + chunk_size, device=self._device
+                ).unsqueeze(0)
+                chunk_cache_seq = torch.arange(
+                    chunk_offset, chunk_offset + chunk_size, device=self._device
+                )
+                chunk_cache_batch = torch.full_like(chunk_cache_seq, batch_idx)
+                chunk_attn = torch.zeros(
+                    1, 1, chunk_size, self._max_len, dtype=self._dtype, device=self._device
+                )
+                for i in range(chunk_size):
+                    chunk_attn[0, 0, i, : chunk_offset + i + 1] = 1.0
+
+                with torch.no_grad():
+                    chunk_logits = self._engine.forward(
+                        input_ids=chunk_input,
+                        position_ids=chunk_positions,
+                        cache_batch_indices=chunk_cache_batch,
+                        cache_seq_indices=chunk_cache_seq,
+                        attention_mask=chunk_attn,
+                    )
+                all_logits.append(chunk_logits)
+
+            gap_logits = torch.cat(all_logits, dim=1)  # [1, n_fwd, vocab]
 
             # Check acceptance: greedy argmax vs actual next token
             greedy_ids = gap_logits[0].argmax(dim=-1)  # [N-1]
