@@ -618,9 +618,19 @@ class InferenceController:
             new_offset = kv_offset + n_accepted
             self._cache_seq_indices[batch_idx, 0] = new_offset
 
+            # Save gap-verified KV snapshot BEFORE tree forward corrupts it
+            kv_end = kv_offset + n_accepted
+            gap_verify_results[batch_idx] = (
+                n_accepted, n_gap,
+                util.encode(torch.tensor([corrected_id], device=self._device)),
+                # KV snapshot: save engine KV up to accepted position
+                self._engine._past_key_values.k_cache[:, batch_idx, :, :kv_end, :].clone(),
+                self._engine._past_key_values.v_cache[:, batch_idx, :, :kv_end, :].clone(),
+            )
+
             self._logger.info(
-                "Gap verify: client=%d, gap=%d, accepted=%d, corrected=%d",
-                client_idx, n_gap, n_accepted, corrected_id,
+                "Gap verify: client=%d, gap=%d, accepted=%d, corrected=%d, kv_end=%d",
+                client_idx, n_gap, n_accepted, corrected_id, kv_end,
             )
 
         # Use actual tree size — engine.forward selects the best CUDA graph
@@ -658,10 +668,32 @@ class InferenceController:
                 forward_t.elapsed,
             )
             if gap_info:
-                resp_data = resp_data + gap_info  # (selection, prefill, e2e, n_accepted, n_gap, corrected_bytes)
+                # gap_info = (n_accepted, n_gap, corrected_bytes, k_snapshot, v_snapshot)
+                resp_data = resp_data + (gap_info[0], gap_info[1], gap_info[2])
             self._resp_queue.put((resp_data, client_idx.item()))
 
         self._reorder_kv_cache(selection=selection)
+
+        # Fix per-client KV for gap-verify batches: restore from snapshot
+        # taken BEFORE tree forward (which corrupts engine KV).
+        for batch_idx, gap_info in gap_verify_results.items():
+            client_idx = self._client_indices[batch_idx].item()
+            if client_idx == -1:
+                continue
+            # gap_info = (n_accepted, n_gap, corrected_bytes, k_snapshot, v_snapshot)
+            k_snap = gap_info[3]
+            v_snap = gap_info[4]
+            new_end = k_snap.size(2)  # kv_end from snapshot shape
+            # Restore from snapshot (clean state, pre-tree-forward)
+            self.k_cache[:, client_idx, :, :new_end, :].copy_(k_snap)
+            self.v_cache[:, client_idx, :, :new_end, :].copy_(v_snap)
+            self.k_cache[:, client_idx, :, new_end:, :].zero_()
+            self.v_cache[:, client_idx, :, new_end:, :].zero_()
+            self._logger.info(
+                "Gap KV restore: client=%d from snapshot, positions 0:%d",
+                client_idx, new_end,
+            )
+
         return forward_t.elapsed, prefill_indices
 
     def _check_batch_condition(self):
