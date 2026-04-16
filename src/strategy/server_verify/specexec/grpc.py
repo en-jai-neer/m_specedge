@@ -562,8 +562,9 @@ class InferenceController:
             n_gap = gap_ids.size(0)
             client_idx = req.client_idx
 
-            # Build input for batch forward of gap tokens
-            kv_offset = self._cache_seq_indices[batch_idx, 0].item()
+            # Build input for batch forward of gap tokens.
+            # Use client's gap_start_position for correct positions.
+            kv_offset = req.gap_start_position
             gap_input = gap_ids[:-1].unsqueeze(0)  # [1, K-1] — predict next token
             gap_positions = torch.arange(
                 kv_offset, kv_offset + n_gap - 1, device=self._device
@@ -623,11 +624,6 @@ class InferenceController:
                 util.encode(torch.tensor([corrected_id], device=self._device)),
             )
 
-            # Update server KV: keep only accepted gap positions
-            # (KV was extended by forward, trim if diverged)
-            new_offset = kv_offset + n_accepted
-            self._cache_seq_indices[batch_idx, 0] = new_offset
-
             # Save gap-verified KV snapshot BEFORE tree forward corrupts it
             kv_end = kv_offset + n_accepted
             gap_verify_results[batch_idx] = (
@@ -638,12 +634,14 @@ class InferenceController:
                 self._engine._past_key_values.v_cache[:, batch_idx, :, :kv_end, :].clone(),
             )
 
+            # Update cache_seq offset so tree forward knows where gap ended
+            self._cache_seq_indices[batch_idx, 0] = kv_offset + n_accepted
+
             self._logger.info(
                 "Gap verify: client=%d, gap=%d, accepted=%d, corrected=%d, "
-                "kv_offset=%d, kv_end=%d, cache_seq_0=%d",
+                "gap_start=%d, kv_end=%d",
                 client_idx, n_gap, n_accepted, corrected_id,
                 kv_offset, kv_end,
-                self._cache_seq_indices[batch_idx, 0].item(),
             )
 
         # Use actual tree size — engine.forward selects the best CUDA graph

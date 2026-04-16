@@ -30,6 +30,7 @@ class GrpcClientController:
         prefill: bool = False,
         prefix: Optional[str] = None,
         gap_token_ids: Optional[torch.Tensor] = None,
+        gap_start_position: int = 0,
     ):
         if prefill and prefix is None and gap_token_ids is None:
             raise ValueError("Prefix or gap_token_ids must be provided for prefill requests.")
@@ -52,6 +53,7 @@ class GrpcClientController:
             prefill=prefill,
             prefix=prefix,
             gap_token_ids=gap_encoded,
+            gap_start_position=gap_start_position,
         )
 
         resp = await self._stub.Validate(request)

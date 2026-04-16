@@ -5,7 +5,7 @@ from typing import ClassVar as _ClassVar, Optional as _Optional
 DESCRIPTOR: _descriptor.FileDescriptor
 
 class ValidateRequest(_message.Message):
-    __slots__ = ("client_idx", "req_idx", "input_ids", "position_ids", "cache_seq_indices", "parent_indices", "attention_mask", "prefill", "prefix", "gap_token_ids")
+    __slots__ = ("client_idx", "req_idx", "input_ids", "position_ids", "cache_seq_indices", "parent_indices", "attention_mask", "prefill", "prefix", "gap_token_ids", "gap_start_position")
     CLIENT_IDX_FIELD_NUMBER: _ClassVar[int]
     REQ_IDX_FIELD_NUMBER: _ClassVar[int]
     INPUT_IDS_FIELD_NUMBER: _ClassVar[int]
@@ -16,6 +16,7 @@ class ValidateRequest(_message.Message):
     PREFILL_FIELD_NUMBER: _ClassVar[int]
     PREFIX_FIELD_NUMBER: _ClassVar[int]
     GAP_TOKEN_IDS_FIELD_NUMBER: _ClassVar[int]
+    GAP_START_POSITION_FIELD_NUMBER: _ClassVar[int]
     client_idx: int
     req_idx: int
     input_ids: bytes
@@ -26,7 +27,8 @@ class ValidateRequest(_message.Message):
     prefill: bool
     prefix: str
     gap_token_ids: bytes
-    def __init__(self, client_idx: _Optional[int] = ..., req_idx: _Optional[int] = ..., input_ids: _Optional[bytes] = ..., position_ids: _Optional[bytes] = ..., cache_seq_indices: _Optional[bytes] = ..., parent_indices: _Optional[bytes] = ..., attention_mask: _Optional[bytes] = ..., prefill: bool = ..., prefix: _Optional[str] = ..., gap_token_ids: _Optional[bytes] = ...) -> None: ...
+    gap_start_position: int
+    def __init__(self, client_idx: _Optional[int] = ..., req_idx: _Optional[int] = ..., input_ids: _Optional[bytes] = ..., position_ids: _Optional[bytes] = ..., cache_seq_indices: _Optional[bytes] = ..., parent_indices: _Optional[bytes] = ..., attention_mask: _Optional[bytes] = ..., prefill: bool = ..., prefix: _Optional[str] = ..., gap_token_ids: _Optional[bytes] = ..., gap_start_position: _Optional[int] = ...) -> None: ...
 
 class ValidateResponse(_message.Message):
     __slots__ = ("selection", "prefill", "server_e2e_ms", "gap_accepted", "gap_total", "gap_corrected_id")

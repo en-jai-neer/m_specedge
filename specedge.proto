@@ -18,6 +18,7 @@ message ValidateRequest {
     bool prefill = 8;
     optional string prefix = 9;
     bytes gap_token_ids = 10;  // Phase B: token IDs to forward for KV catch-up
+    int32 gap_start_position = 11;  // Position of first gap token in sequence
 }
 
 message ValidateResponse {

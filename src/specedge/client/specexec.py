@@ -966,6 +966,7 @@ class SpecExecClient:
                     prefill=prefill,
                     prefix=prefix,
                     gap_token_ids=gap_tokens,
+                    gap_start_position=self._pre_edge_prefix_len if gap_tokens is not None else 0,
                 )
             )
             await asyncio.sleep(0.00001)
