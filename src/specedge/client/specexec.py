@@ -398,6 +398,13 @@ class SpecExecClient:
                 return fresh_token_ids, target_stats
             else:
                 self._logger.info("Gap verify: all %d tokens accepted", gt)
+                # All gap tokens confirmed by 14B — prefix is correct.
+                # Gap tokens already in _prefix_tokens from Phase A.
+                # Skip tree verify (tree wasn't grown this cycle).
+                # Return empty fresh_token_ids (no NEW tokens to add).
+                fresh_token_ids = torch.tensor([], dtype=torch.long, device=self._device).unsqueeze(0)
+                target_stats["num_accepted_tokens"] = 0
+                return fresh_token_ids, target_stats
 
         # Accept rate EMA (for dynamic offload throughput comparison)
         if (self._adaptive_proactive or self._dynamic_offload) and not prefill:
