@@ -283,7 +283,12 @@ class BatchGraphEngine:
                 input_ids = torch.nn.functional.pad(input_ids, (0, pad))
                 position_ids = torch.nn.functional.pad(position_ids, (0, pad))
                 cache_batch_indices = torch.nn.functional.pad(cache_batch_indices, (0, pad * batch_size))
-                cache_seq_indices = torch.nn.functional.pad(cache_seq_indices, (0, pad * batch_size))
+                # Pad cache_seq to safe position (max_len-1) to avoid
+                # corrupting KV cache at position 0
+                cache_seq_indices = torch.nn.functional.pad(
+                    cache_seq_indices, (0, pad * batch_size),
+                    value=self.max_len - 1,
+                )
                 attention_mask = torch.nn.functional.pad(attention_mask, (0, 0, 0, pad))
 
             result = _replay(
