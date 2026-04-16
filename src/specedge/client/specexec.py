@@ -304,11 +304,14 @@ class SpecExecClient:
         self._returning_from_edge = False
 
         if returning_from_edge:
-            # Collect gap tokens for server verification
+            # Collect gap tokens for server verification.
+            # Prepend last prefix token so server can verify gap_ids[0] too.
             if self._gap_token_ids:
-                gap_tokens = torch.cat(self._gap_token_ids).to(self._device)
+                raw_gap = torch.cat(self._gap_token_ids).to(self._device)
+                last_prefix_tok = self._tree.tokens[self._pre_edge_prefix_len - 1].unsqueeze(0)
+                gap_tokens = torch.cat([last_prefix_tok, raw_gap])
                 self._logger.info(
-                    "A→B return: sending %d gap tokens for server verification",
+                    "A→B return: sending %d gap tokens (incl prefix token) for verification",
                     gap_tokens.numel(),
                 )
                 self._gap_token_ids = []

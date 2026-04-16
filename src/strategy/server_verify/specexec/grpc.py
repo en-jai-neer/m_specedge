@@ -563,21 +563,34 @@ class InferenceController:
             client_idx = req.client_idx
 
             # Build input for batch forward of gap tokens.
-            # Use client's gap_start_position for correct positions.
-            kv_offset = req.gap_start_position
-            gap_input = gap_ids[:-1].unsqueeze(0)  # [1, K-1] — predict next token
+            # gap_ids[0] = last prefix token (for verifying first gap token)
+            # gap_ids[1:] = actual gap tokens
+            # Positions start at gap_start-1 (prefix token position)
+            n_actual_gap = n_gap - 1  # exclude prefix token
+            kv_offset = req.gap_start_position - 1  # prefix token position
+            gap_input = gap_ids[:-1].unsqueeze(0)  # [1, N-1]: prefix + gap[:-1]
+            n_fwd = gap_input.size(-1)
             gap_positions = torch.arange(
-                kv_offset, kv_offset + n_gap - 1, device=self._device
+                kv_offset, kv_offset + n_fwd, device=self._device
             ).unsqueeze(0)
             gap_cache_seq = torch.arange(
-                kv_offset, kv_offset + n_gap - 1, device=self._device
+                kv_offset, kv_offset + n_fwd, device=self._device
             )
             gap_cache_batch = torch.full_like(gap_cache_seq, batch_idx)
             gap_attn = torch.zeros(
-                1, 1, n_gap - 1, self._max_len, dtype=self._dtype, device=self._device
+                1, 1, n_fwd, self._max_len, dtype=self._dtype, device=self._device
             )
-            for i in range(n_gap - 1):
+            for i in range(n_fwd):
                 gap_attn[0, 0, i, : kv_offset + i + 1] = 1.0
+
+            self._logger.info(
+                "Gap fwd: client=%d, n_gap=%d (actual=%d), kv_offset=%d, "
+                "positions=%s, input_tokens=%s, target_tokens=%s",
+                client_idx, n_gap, n_actual_gap, kv_offset,
+                gap_positions[0].tolist(),
+                gap_ids[:-1].tolist(),
+                gap_ids[1:].tolist(),
+            )
 
             # Single forward pass for all gap tokens (use engine for KV cache)
             with torch.no_grad():
@@ -590,21 +603,29 @@ class InferenceController:
                 )  # [1, K-1, vocab]
 
             # Check acceptance: greedy argmax vs actual next token
-            greedy_ids = gap_logits[0].argmax(dim=-1)  # [K-1]
-            target_ids = gap_ids[1:]  # [K-1] — next tokens to verify against
+            greedy_ids = gap_logits[0].argmax(dim=-1)  # [N-1]
+            target_ids = gap_ids[1:]  # [N-1] — tokens to verify (all gap tokens)
             matches = (greedy_ids == target_ids)
 
-            # Find first mismatch
+            self._logger.info(
+                "Gap check: greedy=%s, target=%s, matches=%s",
+                greedy_ids.tolist()[:10],
+                target_ids.tolist()[:10],
+                matches.tolist()[:10],
+            )
+
+            # Find first mismatch (n_accepted counts ACTUAL gap tokens, not prefix)
             if matches.all():
-                n_accepted = n_gap
+                n_accepted = n_actual_gap
                 corrected_id = greedy_ids[-1].item()  # 14B's next after last gap
                 # Need one more forward for the token after last gap
+                last_pos_val = kv_offset + n_gap - 1  # position of last gap token
                 last_input = gap_ids[-1:].unsqueeze(0)
-                last_pos = torch.tensor([[kv_offset + n_gap - 1]], device=self._device)
-                last_cache_seq = torch.tensor([kv_offset + n_gap - 1], device=self._device)
+                last_pos = torch.tensor([[last_pos_val]], device=self._device)
+                last_cache_seq = torch.tensor([last_pos_val], device=self._device)
                 last_cache_batch = torch.tensor([batch_idx], device=self._device)
                 last_attn = torch.zeros(1, 1, 1, self._max_len, dtype=self._dtype, device=self._device)
-                last_attn[0, 0, 0, : kv_offset + n_gap] = 1.0
+                last_attn[0, 0, 0, : last_pos_val + 1] = 1.0
                 with torch.no_grad():
                     last_logits = self._engine.forward(
                         input_ids=last_input,
@@ -616,16 +637,21 @@ class InferenceController:
                 corrected_id = last_logits[0, -1].argmax().item()
             else:
                 first_mismatch = (~matches).nonzero(as_tuple=True)[0][0].item()
-                n_accepted = first_mismatch + 1  # accept tokens up to mismatch
+                n_accepted = first_mismatch  # accept gap tokens BEFORE mismatch
                 corrected_id = greedy_ids[first_mismatch].item()
+                self._logger.info(
+                    "Gap mismatch at pos %d: 14B=%d, 1.7B=%d",
+                    first_mismatch, corrected_id, target_ids[first_mismatch].item(),
+                )
 
             gap_verify_results[batch_idx] = (
-                n_accepted, n_gap,
+                n_accepted, n_actual_gap,
                 util.encode(torch.tensor([corrected_id], device=self._device)),
             )
 
             # Save gap-verified KV snapshot BEFORE tree forward corrupts it
-            kv_end = kv_offset + n_accepted
+            # kv_offset is gap_start-1 (prefix token), actual gap KV starts at gap_start
+            kv_end = req.gap_start_position + n_accepted
             gap_verify_results[batch_idx] = (
                 n_accepted, n_gap,
                 util.encode(torch.tensor([corrected_id], device=self._device)),
@@ -635,7 +661,7 @@ class InferenceController:
             )
 
             # Update cache_seq offset so tree forward knows where gap ended
-            self._cache_seq_indices[batch_idx, 0] = kv_offset + n_accepted
+            self._cache_seq_indices[batch_idx, 0] = req.gap_start_position + n_accepted
 
             self._logger.info(
                 "Gap verify: client=%d, gap=%d, accepted=%d, corrected=%d, "
