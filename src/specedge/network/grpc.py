@@ -59,7 +59,7 @@ class GrpcClientController:
         resp = await self._stub.Validate(request)
 
         gap_corrected = None
-        if resp.gap_accepted > 0 and resp.gap_corrected_id:
+        if resp.gap_total > 0 and resp.gap_corrected_id:
             gap_corrected = decode(
                 resp.gap_corrected_id, device=self._device,
                 dtype=torch.long, shape=1,

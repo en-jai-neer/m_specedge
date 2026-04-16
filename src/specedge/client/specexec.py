@@ -728,6 +728,8 @@ class SpecExecClient:
 
         input_indices = candidate_indices
 
+        input_indices = candidate_indices
+
         input_ids = self._tree.tokens[input_indices].unsqueeze(0)
         position_ids = self._tree.positions[input_indices].unsqueeze(0)
         cache_seq_indices = input_indices
@@ -735,6 +737,17 @@ class SpecExecClient:
             cache_seq_indices, 0, dtype=torch.long, device=self._device
         )
         attention_mask = self._tree.amask[..., input_indices, :]
+
+        self._logger.info(
+            "_process_candidates: candidates=%s, input_shape=%s, "
+            "attn_shape=%s, attn_numel=%d, pos=%s, tree.prefix=%d, tree.end=%d",
+            candidate_indices.tolist()[:5],
+            list(input_ids.shape),
+            list(attention_mask.shape),
+            attention_mask.numel(),
+            position_ids[0].tolist()[:5],
+            self._tree.prefix_len, self._tree.end,
+        )
 
         with util.Timing(device=self._device, mode=self._draft_forward_time_mode) as t:
             logits = self._engine.forward(
