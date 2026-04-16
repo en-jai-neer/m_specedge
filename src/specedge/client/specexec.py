@@ -237,37 +237,13 @@ class SpecExecClient:
                 _switched_to_edge = False
                 n_gap = len(self._gap_token_ids)
                 self._logger.info(
-                    "Edge→Server return at step %d (gap=%d tokens, rollback prefix %d→%d)",
+                    "Edge→Server return at step %d (gap=%d tokens, sending for verification)",
                     step_idx, n_gap,
-                    self._tree.prefix_len, self._pre_edge_prefix_len,
                 )
-                # Rollback: uncommit gap tokens from prefix → make them
-                # tree candidates so server can verify them (like spec decode
-                # draft). This prevents context pollution from wrong tokens.
-                self._logger.info(
-                    "Rollback: tree before: prefix=%d end=%d, rolling back to prefix=%d",
-                    self._tree.prefix_len, self._tree.end, self._pre_edge_prefix_len,
-                )
-                # Clean tree beyond pre-edge prefix: reset end to only include
-                # gap tokens from THIS Phase A (not leftover from previous cycles)
-                gap_end = self._pre_edge_prefix_len + n_gap
-                self._tree.end = gap_end
-                self._tree.prefix_len = self._pre_edge_prefix_len
-                self._tree.status[
-                    self._pre_edge_prefix_len : self._tree.end
-                ] = self._tree.PROCESSED
-                # Also rollback _prefix_tokens (Phase A appended n_gap tokens)
-                self._prefix_tokens = self._prefix_tokens[:, :-n_gap]
-                self._gap_token_ids = []
+                # Don't rollback here — gap tokens stay committed in prefix.
+                # Server will verify via batch forward and return diverge point.
+                # Rollback happens in _cycle after receiving gap_accepted.
                 self._returning_from_edge = True
-                # Rollback edge engine KV cache to pre-edge state.
-                # Gap positions have stale 1.7B KV — must be cleared so
-                # subsequent _grow_tree drafts use correct context.
-                pre = self._pre_edge_prefix_len
-                self._engine.gather(
-                    torch.arange(pre, device=self._device),
-                    torch.arange(pre, device=self._device),
-                )
 
             if _switched_to_edge:
                 # Save prefix_len RIGHT BEFORE entering edge phase
@@ -326,27 +302,28 @@ class SpecExecClient:
         self._returning_from_edge = False
 
         if returning_from_edge:
-            n_gap = self._tree.end - self._tree.prefix_len
-            self._logger.info(
-                "A→B return: %d gap tokens in tree as candidates for verification",
-                n_gap,
-            )
+            # Collect gap tokens for server verification
+            if self._gap_token_ids:
+                gap_tokens = torch.cat(self._gap_token_ids).to(self._device)
+                self._logger.info(
+                    "A→B return: sending %d gap tokens for server verification",
+                    gap_tokens.numel(),
+                )
+                self._gap_token_ids = []
             # Disable proactive for this cycle
             if self._proactive_client:
                 self._proactive_draft = False
-            # Skip _grow_tree — gap tokens ARE the draft (linear chain)
-            draft_stats = {"forward_t": []}
-            draft_t_elapsed = 0.0
         else:
-            # Normal Phase B: grow speculation tree
             if self._gap_token_ids:
                 self._gap_token_ids = []
 
+        # Grow tree (skip when returning — gap tokens are the "draft")
         if not returning_from_edge:
             with util.Timing(device=self._device, mode="sync") as draft_t:
                 draft_stats = self._grow_tree(prefill)
             draft_t_elapsed = draft_t.elapsed
         else:
+            draft_stats = {"forward_t": []}
             draft_t_elapsed = 0.0
 
         # Update draft time + edge fwd cost EMAs for dynamic offload
@@ -374,6 +351,53 @@ class SpecExecClient:
             fresh_token_ids, target_stats = await self._validate_tree(
                 req_idx, prefill, gap_tokens=gap_tokens
             )
+
+        # Handle gap divergence: rollback prefix to accepted point
+        if returning_from_edge and target_stats.get("gap_total", 0) > 0:
+            ga = target_stats["gap_accepted"]
+            gt = target_stats["gap_total"]
+            gc = target_stats["gap_corrected"]
+            if ga < gt:
+                # Diverge: discard tokens after diverge point
+                n_discard = gt - ga
+                self._logger.info(
+                    "Gap diverge: accepted %d/%d, discarding %d tokens, corrected=%s",
+                    ga, gt, n_discard, gc,
+                )
+                # Rollback prefix: keep pre_edge + ga tokens, discard rest
+                pre = self._pre_edge_prefix_len
+                new_prefix = pre + ga
+                # Rollback tree
+                self._tree.prefix_len = new_prefix
+                self._tree.end = new_prefix
+                self._tree.status[: new_prefix] = self._tree.PROMPT
+                self._tree._init_attention_mask()
+                # Rollback engine KV
+                self._engine.gather(
+                    torch.arange(new_prefix, device=self._device),
+                    torch.arange(new_prefix, device=self._device),
+                )
+                # Rollback _prefix_tokens
+                self._prefix_tokens = self._prefix_tokens[:, : self._num_original_tokens + new_prefix]
+                # Add corrected token from 14B
+                if gc is not None:
+                    self._tree.add(
+                        token_ids=gc,
+                        token_positions=torch.tensor([new_prefix], device=self._device),
+                        parent_indices=torch.tensor([new_prefix - 1], device=self._device),
+                        logprobs=torch.tensor([0.0], device=self._device),
+                    )
+                    self._tree.prefix_len = self._tree.end
+                    self._tree.status[: self._tree.prefix_len - 1] = self._tree.PROMPT
+                    self._tree._init_attention_mask()
+                    fresh_token_ids = gc.unsqueeze(0)
+                else:
+                    fresh_token_ids = torch.tensor([], dtype=torch.long, device=self._device).unsqueeze(0)
+                # Skip normal tree processing — tree was drafted on wrong context
+                target_stats["num_accepted_tokens"] = fresh_token_ids.size(-1)
+                return fresh_token_ids, target_stats
+            else:
+                self._logger.info("Gap verify: all %d tokens accepted", gt)
 
         # Accept rate EMA (for dynamic offload throughput comparison)
         if (self._adaptive_proactive or self._dynamic_offload) and not prefill:
@@ -1174,6 +1198,9 @@ class SpecExecClient:
             "proactive_time_budget": SpecExecClient._shared_proactive_time_budget,
             "ema_server_rtt": SpecExecClient._shared_ema_server_rtt if self._adaptive_proactive else None,
             "server_e2e_ms": server_e2e_ms,
+            "gap_accepted": gap_accepted,
+            "gap_total": gap_total_returned,
+            "gap_corrected": gap_corrected,
         }
 
         return fresh_token_ids, stats
