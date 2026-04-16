@@ -290,6 +290,10 @@ class SpecExecClient:
                 "Passing %d gap tokens for server KV catch-up", gap_tokens.numel(),
             )
             self._gap_token_ids = []
+            # Disable proactive for this cycle — tree is prefix-only after Phase A,
+            # so proactive depth should not reduce main tree beam length.
+            if self._proactive_client:
+                self._proactive_draft = False
 
         with util.Timing(device=self._device, mode="sync") as draft_t:
             draft_stats = self._grow_tree(prefill)
@@ -504,8 +508,16 @@ class SpecExecClient:
                 proactive_levels -= self._last_proactive_depth_reduction
             max_beam_len = max(0, self._max_beam_len - proactive_levels)
 
-        if torch.where(self._tree.status == self._tree.CANDIDATE)[0].numel() == 0:
+        n_candidates = torch.where(self._tree.status == self._tree.CANDIDATE)[0].numel()
+        if n_candidates == 0:
             max_beam_len = 0
+
+        self._logger.info(
+            "_grow_tree DEBUG: prefill=%s, candidates=%d, max_beam_len=%d, "
+            "tree.end=%d, prefix_len=%d",
+            prefill, n_candidates, max_beam_len,
+            self._tree.end, self._tree.prefix_len,
+        )
 
         for cnt in range(max_beam_len):
             self._logger.debug("Growing tree: %d / %d", cnt, max_beam_len)
@@ -740,6 +752,18 @@ class SpecExecClient:
             target_parent_indices = self._tree.parents[: self._tree.end][
                 target_token_map_bool
             ]
+
+            self._logger.info(
+                "validate_tree DEBUG: tree.end=%d, prefix_len=%d, "
+                "n_processed=%d, n_target=%d, n_parent=%d, gap=%s, "
+                "status_tail=%s",
+                self._tree.end, self._tree.prefix_len,
+                (self._tree.status[: self._tree.end] >= self._tree.PROCESSED).sum().item(),
+                target_token_indices.numel(),
+                target_parent_indices.numel(),
+                gap_tokens.numel() if gap_tokens is not None else 0,
+                self._tree.status[max(0, self._tree.prefix_len - 3): self._tree.end].tolist(),
+            )
 
             input_token_map_bool = target_token_map_bool.clone()
             if target_parent_indices.numel() > 0:
