@@ -98,13 +98,22 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
             await asyncio.sleep(self._additional_latency_ms / 1000)  # send delay
 
         self._recv_queue.put(request.SerializeToString())
-        selection, prefill_cnt, server_forward_ms = await asyncio.wait_for(fut, timeout=5.0)
+        resp_data = await asyncio.wait_for(fut, timeout=5.0)
 
         if self._additional_latency_ms > 0:
             await asyncio.sleep(self._additional_latency_ms / 1000)  # recv delay
 
+        # Unpack response: (selection, prefill, e2e, [gap_accepted, gap_total, gap_corrected])
+        selection = resp_data[0]
+        prefill_cnt = resp_data[1]
+        server_forward_ms = resp_data[2]
+        gap_accepted = resp_data[3] if len(resp_data) > 3 else 0
+        gap_total = resp_data[4] if len(resp_data) > 4 else 0
+        gap_corrected = resp_data[5] if len(resp_data) > 5 else b""
+
         return specedge_pb2.ValidateResponse(
             selection=selection, prefill=prefill_cnt, server_e2e_ms=server_forward_ms,
+            gap_accepted=gap_accepted, gap_total=gap_total, gap_corrected_id=gap_corrected,
         )
 
     def _init_inference_loop(self):
@@ -534,8 +543,85 @@ class InferenceController:
                     attention_mask=attention_mask,
                 )
 
-        # Gap tokens (Phase B KV catch-up) are now included in the main
-        # verify input by the client — no separate prefill needed.
+        # Gap token verification: batch forward on gap tokens, check acceptance
+        gap_verify_results = {}  # batch_idx → (n_accepted, corrected_id_bytes)
+        for batch_idx, req in enumerate(batch):
+            if not req.gap_token_ids or len(req.gap_token_ids) == 0:
+                continue
+            gap_ids = util.decode(req.gap_token_ids, self._device, torch.long, (-1,))
+            n_gap = gap_ids.size(0)
+            client_idx = req.client_idx
+
+            # Build input for batch forward of gap tokens
+            kv_offset = self._cache_seq_indices[batch_idx, 0].item()
+            gap_input = gap_ids[:-1].unsqueeze(0)  # [1, K-1] — predict next token
+            gap_positions = torch.arange(
+                kv_offset, kv_offset + n_gap - 1, device=self._device
+            ).unsqueeze(0)
+            gap_cache_seq = torch.arange(
+                kv_offset, kv_offset + n_gap - 1, device=self._device
+            )
+            gap_cache_batch = torch.full_like(gap_cache_seq, batch_idx)
+            gap_attn = torch.zeros(
+                1, 1, n_gap - 1, self._max_len, dtype=self._dtype, device=self._device
+            )
+            for i in range(n_gap - 1):
+                gap_attn[0, 0, i, : kv_offset + i + 1] = 1.0
+
+            # Single forward pass for all gap tokens
+            with torch.no_grad():
+                gap_logits = self._engine._model.forward(
+                    input_ids=gap_input,
+                    position_ids=gap_positions,
+                    cache_batch_indices=gap_cache_batch,
+                    cache_seq_indices=gap_cache_seq,
+                    attention_mask=gap_attn,
+                )  # [1, K-1, vocab]
+
+            # Check acceptance: greedy argmax vs actual next token
+            greedy_ids = gap_logits[0].argmax(dim=-1)  # [K-1]
+            target_ids = gap_ids[1:]  # [K-1] — next tokens to verify against
+            matches = (greedy_ids == target_ids)
+
+            # Find first mismatch
+            if matches.all():
+                n_accepted = n_gap
+                corrected_id = greedy_ids[-1].item()  # 14B's next after last gap
+                # Need one more forward for the token after last gap
+                last_input = gap_ids[-1:].unsqueeze(0)
+                last_pos = torch.tensor([[kv_offset + n_gap - 1]], device=self._device)
+                last_cache_seq = torch.tensor([kv_offset + n_gap - 1], device=self._device)
+                last_cache_batch = torch.tensor([batch_idx], device=self._device)
+                last_attn = torch.zeros(1, 1, 1, self._max_len, dtype=self._dtype, device=self._device)
+                last_attn[0, 0, 0, : kv_offset + n_gap] = 1.0
+                with torch.no_grad():
+                    last_logits = self._engine._model.forward(
+                        input_ids=last_input,
+                        position_ids=last_pos,
+                        cache_batch_indices=last_cache_batch,
+                        cache_seq_indices=last_cache_seq,
+                        attention_mask=last_attn,
+                    )
+                corrected_id = last_logits[0, -1].argmax().item()
+            else:
+                first_mismatch = (~matches).nonzero(as_tuple=True)[0][0].item()
+                n_accepted = first_mismatch + 1  # accept tokens up to mismatch
+                corrected_id = greedy_ids[first_mismatch].item()
+
+            gap_verify_results[batch_idx] = (
+                n_accepted, n_gap,
+                util.encode(torch.tensor([corrected_id], device=self._device)),
+            )
+
+            # Update server KV: keep only accepted gap positions
+            # (KV was extended by forward, trim if diverged)
+            new_offset = kv_offset + n_accepted
+            self._cache_seq_indices[batch_idx, 0] = new_offset
+
+            self._logger.info(
+                "Gap verify: client=%d, gap=%d, accepted=%d, corrected=%d",
+                client_idx, n_gap, n_accepted, corrected_id,
+            )
 
         # Use actual tree size — engine.forward selects the best CUDA graph
         max_actual = max(actual_n_beams_per_batch)
@@ -565,12 +651,15 @@ class InferenceController:
             if client_idx == -1:
                 continue
             n = actual_n_beams_per_batch[batch_idx]
-            self._resp_queue.put(
-                (
-                    (util.encode(selection[batch_idx, :n]), len(prefill_indices), forward_t.elapsed),
-                    client_idx.item(),
-                )
+            gap_info = gap_verify_results.get(batch_idx)
+            resp_data = (
+                util.encode(selection[batch_idx, :n]),
+                len(prefill_indices),
+                forward_t.elapsed,
             )
+            if gap_info:
+                resp_data = resp_data + gap_info  # (selection, prefill, e2e, n_accepted, n_gap, corrected_bytes)
+            self._resp_queue.put((resp_data, client_idx.item()))
 
         self._reorder_kv_cache(selection=selection)
         return forward_t.elapsed, prefill_indices

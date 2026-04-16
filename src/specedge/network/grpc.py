@@ -56,9 +56,18 @@ class GrpcClientController:
 
         resp = await self._stub.Validate(request)
 
-        return decode(
-            resp.selection,
-            device=self._device,
-            dtype=torch.long,
-            shape=input_ids.size(-1),
-        ), resp.prefill, resp.server_e2e_ms
+        gap_corrected = None
+        if resp.gap_accepted > 0 and resp.gap_corrected_id:
+            gap_corrected = decode(
+                resp.gap_corrected_id, device=self._device,
+                dtype=torch.long, shape=1,
+            )
+
+        return (
+            decode(resp.selection, device=self._device, dtype=torch.long, shape=input_ids.size(-1)),
+            resp.prefill,
+            resp.server_e2e_ms,
+            resp.gap_accepted,
+            resp.gap_total,
+            gap_corrected,
+        )

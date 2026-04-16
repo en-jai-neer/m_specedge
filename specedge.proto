@@ -24,6 +24,9 @@ message ValidateResponse {
     bytes selection = 1;
     int32 prefill = 2;
     float server_e2e_ms = 3;
+    int32 gap_accepted = 4;      // gap tokens accepted (0 = no gap or all rejected)
+    int32 gap_total = 5;         // total gap tokens sent
+    bytes gap_corrected_id = 6;  // 14B's token at diverge point
 }
 
 message SyncRequest { }

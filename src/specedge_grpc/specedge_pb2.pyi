@@ -29,14 +29,20 @@ class ValidateRequest(_message.Message):
     def __init__(self, client_idx: _Optional[int] = ..., req_idx: _Optional[int] = ..., input_ids: _Optional[bytes] = ..., position_ids: _Optional[bytes] = ..., cache_seq_indices: _Optional[bytes] = ..., parent_indices: _Optional[bytes] = ..., attention_mask: _Optional[bytes] = ..., prefill: bool = ..., prefix: _Optional[str] = ..., gap_token_ids: _Optional[bytes] = ...) -> None: ...
 
 class ValidateResponse(_message.Message):
-    __slots__ = ("selection", "prefill", "server_e2e_ms")
+    __slots__ = ("selection", "prefill", "server_e2e_ms", "gap_accepted", "gap_total", "gap_corrected_id")
     SELECTION_FIELD_NUMBER: _ClassVar[int]
     PREFILL_FIELD_NUMBER: _ClassVar[int]
     SERVER_E2E_MS_FIELD_NUMBER: _ClassVar[int]
+    GAP_ACCEPTED_FIELD_NUMBER: _ClassVar[int]
+    GAP_TOTAL_FIELD_NUMBER: _ClassVar[int]
+    GAP_CORRECTED_ID_FIELD_NUMBER: _ClassVar[int]
     selection: bytes
     prefill: int
     server_e2e_ms: float
-    def __init__(self, selection: _Optional[bytes] = ..., prefill: _Optional[int] = ..., server_e2e_ms: _Optional[float] = ...) -> None: ...
+    gap_accepted: int
+    gap_total: int
+    gap_corrected_id: bytes
+    def __init__(self, selection: _Optional[bytes] = ..., prefill: _Optional[int] = ..., server_e2e_ms: _Optional[float] = ..., gap_accepted: _Optional[int] = ..., gap_total: _Optional[int] = ..., gap_corrected_id: _Optional[bytes] = ...) -> None: ...
 
 class SyncRequest(_message.Message):
     __slots__ = ()

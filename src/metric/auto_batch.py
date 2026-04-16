@@ -169,13 +169,84 @@ def plain_text_print(df: pl.DataFrame):
     print("\t".join(values))
 
 
+def print_accuracy(data_folder_path: Path, console=None):
+    """Evaluate accuracy from auto_batch log using util.evaluate_response."""
+    import re
+
+    if console is None:
+        console = Console()
+
+    log_path = data_folder_path / "auto.log"
+
+    if not log_path.exists():
+        return
+
+    # Find config yaml (saved as {exp_name}.yaml)
+    config_files = list(data_folder_path.glob("*.yaml"))
+    if not config_files:
+        console.print("[yellow]No config yaml found for accuracy evaluation[/yellow]")
+        return
+    config_path = config_files[0]
+
+    # Read dataset name from config
+    import yaml
+    with open(config_path) as f:
+        config = yaml.safe_load(f)
+    dataset_name = config["base"]["dataset"]
+
+    # Extract generated text per request from log
+    with open(log_path) as f:
+        content = f.read()
+
+    pattern = r"Request (\d+) completed\.\n.*?Generated tokens: (.*?)(?=\n\d{4}-\d{2}|\Z)"
+    generated = {}
+    for m in re.finditer(pattern, content, re.DOTALL):
+        rid = int(m.group(1))
+        text = m.group(2).strip()
+        generated[rid] = text
+
+    if not generated:
+        return
+
+    # Load gold answers and evaluate
+    try:
+        import util
+        # load_dataset populates BENCHMARK_ANSWERS as side effect
+        util.load_dataset(dataset_name, model_name=config["base"]["model"])
+
+        correct = 0
+        total = 0
+        for rid in sorted(generated):
+            result = util.score_benchmark_answer(rid, generated[rid])
+            if result is None:
+                continue
+            if result.get("correct"):
+                correct += 1
+            total += 1
+
+        if total == 0:
+            return
+
+        acc = correct / total * 100
+
+        table = Table(title="Accuracy")
+        table.add_column("Metric", justify="left")
+        table.add_column("Value", justify="right", min_width=20)
+        table.add_row("Benchmark", dataset_name)
+        table.add_row("Accuracy", f"{acc:.1f}% ({correct}/{total})")
+        console.print(table)
+
+    except Exception as e:
+        console.print(f"[yellow]Accuracy evaluation failed: {e}[/yellow]")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("-d", "--data", help="Path to the data file")
     parser.add_argument("--plain", action="store_true", help="Use plain text output")
     parser.add_argument("--gpu", default="A100_80", type=str, choices=["A100_80", "A100_40"])
     args = parser.parse_args()
-    
+
     if args.gpu == "A100_80":
         print("Using A100_80 GPU")
         GPU_COST = A100_80_GPU_COST
@@ -196,3 +267,4 @@ if __name__ == "__main__":
         plain_text_print(df)
     else:
         pprint(df)
+        print_accuracy(data_folder_path)

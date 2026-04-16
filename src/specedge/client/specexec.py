@@ -907,6 +907,7 @@ class SpecExecClient:
                     parent_indices=target_parent_indices,
                     prefill=prefill,
                     prefix=prefix,
+                    gap_token_ids=gap_tokens,
                 )
             )
             await asyncio.sleep(0.00001)
@@ -933,9 +934,11 @@ class SpecExecClient:
             # Check if server finished during proactive (before awaiting)
             _server_done_early = target_result.done()
 
-            selection, prefill_cnt, server_e2e_ms = (
-                target_result.result() if _server_done_early else await target_result
-            )
+            result = target_result.result() if _server_done_early else await target_result
+            selection, prefill_cnt, server_e2e_ms = result[0], result[1], result[2]
+            gap_accepted = result[3] if len(result) > 3 else 0
+            gap_total_returned = result[4] if len(result) > 4 else 0
+            gap_corrected = result[5] if len(result) > 5 else None
 
             # Update EMAs for adaptive proactive and/or dynamic offload
             if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:
