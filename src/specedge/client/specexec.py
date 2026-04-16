@@ -150,9 +150,12 @@ class SpecExecClient:
         # speculative decoding phase
         # Track accept rate for server→edge transition
         _switched_to_edge = False
-        # Reset cumulative softmax per query
+        # Reset per-query state
         self._cumul_draft_softmax_sum = 0.0
         self._cumul_draft_softmax_cnt = 0
+        self._in_edge_phase = False
+        self._edge_phase_tokens = 0
+        self._gap_token_ids = []
 
         while (
             self._prefix_tokens.numel()
@@ -236,11 +239,7 @@ class SpecExecClient:
                     "Speculative Decoding phase: req_idx=%d, step_idx=%d",
                     req_idx, step_idx,
                 )
-                # After A→B return, run as prefill to re-init tree + server KV
-                _use_prefill = (len(self._gap_token_ids) > 0)
-                fresh_tokens = await self._cycle(
-                    req_idx, step_idx, prefill=_use_prefill,
-                )
+                fresh_tokens = await self._cycle(req_idx, step_idx)
 
             eos_positions = (fresh_tokens == self._tokenizer.eos_token_id).nonzero()
             if eos_positions.numel() > 0:
