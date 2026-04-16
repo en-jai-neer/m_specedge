@@ -214,11 +214,14 @@ class SpecExecClient:
                     )
                     _switched_to_edge = True
 
-            # Phase A→B return: if edge phase exited, return to server
+            # Phase A→B return: if edge phase exited after generating tokens.
+            # gap_token_ids > 0 ensures we've actually been in edge phase
+            # (not just switched — _in_edge_phase is set inside _edge_only_cycle)
             if (
                 _switched_to_edge
                 and self._phase_allow_return
                 and not self._in_edge_phase
+                and len(self._gap_token_ids) > 0
             ):
                 _switched_to_edge = False
                 self._logger.info(
@@ -277,7 +280,7 @@ class SpecExecClient:
         # Collect gap tokens from Phase A (if returning from edge-only)
         gap_tokens = None
         if self._gap_token_ids:
-            gap_tokens = torch.stack(self._gap_token_ids).to(self._device)
+            gap_tokens = torch.cat(self._gap_token_ids).to(self._device)
             self._logger.info(
                 "Passing %d gap tokens for server KV catch-up", gap_tokens.numel(),
             )
