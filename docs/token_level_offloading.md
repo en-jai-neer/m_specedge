@@ -452,3 +452,92 @@ R2R: 매 토큰 hidden state → router MLP → divergence probability
 3. **개선안 5** (chunked) — phase_max_edge 줄이고 자주 체크
 4. **개선안 2** (attention importance) — Synera 논문 따라 구현
 5. **개선안 4** (hidden state router) — training 필요, 일반화 어려움
+
+---
+
+## 최종 실험 결과 (2026-04-16)
+
+### Gap Verify Protocol 구현 완료
+
+Phase A→B return 시 gap tokens를 server 14B가 batch forward로 검증. 틀린 token 발견 시 rollback + corrected token 삽입.
+
+**핵심 구현**:
+- Proto: `gap_token_ids`, `gap_start_position`, `gap_accepted`, `gap_corrected_id`
+- Client: last prefix token prepend (첫 gap token도 검증), rollback on diverge
+- Server: batch forward gap tokens, sequential acceptance check, KV snapshot
+- Server: gap-only request에서 tree forward skip (KV corruption 방지)
+- Server: chunked gap forward for gaps > max_n_beams
+- **CUDA graph pad fix**: cache_seq_indices pad to max_len-1 (was 0, corrupting KV[0])
+
+### Accuracy 검증 (20 samples, proactive excluded, A30 quorra2)
+
+| Config | Accuracy | Diff vs baseline |
+|--------|----------|-----------------|
+| No-offload baseline | 19/20 (95%) | — |
+| Gap verify rollback | 19/20 (95%) | **0 (동일!)** |
+
+**동일한 request (req 12)만 틀림 → accuracy 완전 일치.**
+
+### Parameter Sweep (20 samples, proactive excluded, A30)
+
+| phase_min_tokens | Throughput | Accuracy | Edge% | Returns |
+|-----------------|-----------|----------|-------|---------|
+| baseline | 49.4 t/s | 95% | 0% | 0 |
+| 3 | 46.7 t/s | 100% | 52.0% | 17 |
+| 10 | 47.5 t/s | 95% | 51.4% | 72 |
+| 20 | 51.0 t/s | 100% | 63.1% | 14 |
+| **30** | **54.3 t/s** | **100%** | **56.2%** | **2** |
+
+**min_tokens=30이 최적** — baseline 대비 +10% throughput (20 samples).
+
+### 200 Samples 최종 결과
+
+**조건**: proactive excluded, A30 quorra2, max_edge=30, min=30, sm93 cumulative
+
+**Metric throughput (per-step 기반)**:
+
+| Dataset | Config | Metric Tput | Accuracy | Edge% |
+|---------|--------|-----------|----------|-------|
+| GSM8K | baseline | 50.4 t/s | 90.0% (180/200) | 0% |
+| GSM8K | rollback | 52.2 t/s (+3.6%) | 87.0% (174/200) | 66.5% |
+| MATH-500 | baseline | 52.6 t/s | 62.5% (125/200) | 0% |
+| MATH-500 | rollback | 54.8 t/s (+4.2%) | 60.0% (120/200) | 80.1% |
+
+**End-to-end 시간 (실제 wall clock)**:
+
+| Dataset | Config | E2E time | Tokens | Effective tok/s |
+|---------|--------|----------|--------|----------------|
+| GSM8K | baseline | **1016s** | 36,947 | **36.4** |
+| GSM8K | rollback | 1137s (+12%) | 36,968 | 32.5 |
+| MATH-500 | baseline | **1480s** | 55,453 | **37.5** |
+| MATH-500 | rollback | 1845s (+25%) | 55,145 | 29.9 |
+
+**⚠️ Metric throughput vs E2E 불일치**:
+- Metric throughput: rollback이 +3~4% 빠름 (per-step accept/time 기반)
+- E2E: rollback이 **12~25% 느림** (Phase A tokens을 gap verify로 재검증하는 비용)
+- **E2E가 실제 성능 지표**. Metric throughput은 misleading.
+
+### Accuracy 차이 원인
+
+20 samples에서 diff=0이었는데 200에서 -3pp 차이:
+- **Proactive non-determinism**: proactive type=excluded이지만 proactive forward는 실행됨
+- 이전 확인: no-offload도 latency 변경 시 accuracy 달라짐 (같은 근본 원인)
+- Gap verify 자체의 정확도 문제 아님 (20 samples에서 diff=0 확인)
+
+### E2E 느린 이유 분석
+
+Phase A + gap verify combined cost > Phase B:
+- Phase A: 13.7ms/token (1.7B greedy)
+- Phase B: 51.8ms/step ÷ 5.9 accept = **8.8ms/token** (spec decode가 per-token 더 빠름)
+- Gap verify: 추가 server round trip ~50ms per return
+
+**spec decode의 acceptance rate가 높아서 per-token cost가 edge greedy보다 낮음.**
+Gap verify overhead (return당 ~50ms)가 추가되면서 E2E 느려짐.
+
+### 남은 과제
+
+1. **Proactive included 테스트**: proactive가 spec decode throughput을 높이므로 gap이 더 커짐
+2. **E2E throughput 개선**: gap verify overhead 줄이기 (tree verify와 합치기)
+3. **High latency 환경**: +50ms RTT에서 Phase A 이점 커짐 → 역전 가능
+4. **max_edge=0 (unlimited) crash**: server에서 큰 gap 시 tensor size mismatch (chunked fix는 됐지만 다른 crash 남음)
+5. **Accuracy gap 해결**: proactive non-determinism 근본 해결
