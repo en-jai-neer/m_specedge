@@ -404,6 +404,23 @@ class SpecExecClient:
                     fresh_token_ids = gc.unsqueeze(0)
                 else:
                     fresh_token_ids = torch.tensor([], dtype=torch.long, device=self._device).unsqueeze(0)
+                # Log gap verify result with correct accepted count
+                n_final_accepted = ga + (1 if gc is not None else 0)  # accepted gaps + corrected
+                self._result_logger.log({
+                    "client_idx": self._client_idx,
+                    "req_idx": req_idx,
+                    "step_idx": step_idx,
+                    "draft": {"forward": [], "end_to_end": 0},
+                    "target": {
+                        "client_preprocess": 0, "client_wait": 0,
+                        "client_postprocess": 0, "end_to_end": 0,
+                        "prefill": 0, "proactive": False, "prev_proactive": False,
+                        "proactive_depth_reduction": 0,
+                        "phase": "gap_verify",
+                    },
+                    "num_accepted_tokens": n_final_accepted,
+                })
+
                 # Verify consistency
                 expected_pt = self._pre_edge_prefix_tokens_len + ga + (1 if gc is not None else 0)
                 actual_pt = self._prefix_tokens.size(-1)
@@ -432,8 +449,22 @@ class SpecExecClient:
                 self._tree.status[: self._tree.prefix_len - 1] = self._tree.PROMPT
                 self._tree.status[self._tree.prefix_len - 1] = self._tree.CANDIDATE
                 self._tree._init_attention_mask()
+                # Log all-accepted gap tokens
+                self._result_logger.log({
+                    "client_idx": self._client_idx,
+                    "req_idx": req_idx,
+                    "step_idx": step_idx,
+                    "draft": {"forward": [], "end_to_end": 0},
+                    "target": {
+                        "client_preprocess": 0, "client_wait": 0,
+                        "client_postprocess": 0, "end_to_end": 0,
+                        "prefill": 0, "proactive": False, "prev_proactive": False,
+                        "proactive_depth_reduction": 0,
+                        "phase": "gap_verify",
+                    },
+                    "num_accepted_tokens": gt,  # all gap tokens accepted
+                })
                 fresh_token_ids = torch.tensor([], dtype=torch.long, device=self._device).unsqueeze(0)
-                target_stats["num_accepted_tokens"] = 0
                 return fresh_token_ids
 
         # Accept rate EMA (for dynamic offload throughput comparison)
@@ -592,7 +623,7 @@ class SpecExecClient:
                     "proactive_depth_reduction": 0,
                     "phase": "A",
                 },
-                "num_accepted_tokens": 1,
+                "num_accepted_tokens": 0,  # tentative — counted at gap verify
             }
         )
 
