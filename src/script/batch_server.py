@@ -30,10 +30,12 @@ async def serve():
 
     server = grpc.aio.server()
     specedge_pb2_grpc.add_SpecEdgeServiceServicer_to_server(controller, server)
-    server.add_insecure_port("[::]:8000")
+    port = os.environ.get("SPECEDGE_SERVER_PORT", "8000")
+    server.add_insecure_port(f"[::]:{port}")
 
     try:
         await server.start()
+        logger.info("gRPC server listening on port %s", port)
         await shutdown_event.wait()
 
         await server.stop(grace=2.0)
