@@ -1,0 +1,445 @@
+# Advanced Speculative Decoding — Tree 구조 최적화 및 최신 기법
+
+최종 업데이트: 2026-04-17
+
+## 배경: 현재 SpecEdge의 Tree 메커니즘
+
+SpecEdge는 **고정 tree 구조**를 사용:
+- Depth = `max_beam_len` (기본 4)
+- 매 depth에서 top-k branching (`max_branch_width=16`)
+- Budget (`max_budget=32`)에 도달하면 logprob 기준 trim
+- 구조가 매 step 동일 — context/confidence에 따라 적응 안 함
+
+이 방식은 SpecInfer (OSDI'23) 기반으로, 2023년 수준의 tree-based speculative decoding.
+
+---
+
+## 1. EAGLE Series (SOTA, 2024-2025)
+
+### 1.1 EAGLE-1 (ICML 2024)
+
+**핵심**: LLM의 **second-top-layer feature vector**를 extrapolation하여 draft. 별도 draft model 없이 target model 자체에서 feature 추출.
+
+- 1-layer lightweight head로 다음 토큰의 feature 예측
+- Feature → LM head → draft token
+- **Speedup**: 2.1-3.5x (vanilla AR 대비)
+- **Lossless**: standard rejection sampling 유지
+
+### 1.2 EAGLE-2 (EMNLP 2024) — 가장 적용 가능
+
+**핵심**: Draft model의 **confidence score ≈ acceptance rate** (well-calibrated). 이를 이용해 **dynamic draft tree** 구성.
+
+**Dynamic Tree 알고리즘**:
+1. **Expansion**: 각 leaf node에서 top-k tokens + confidence scores 생성
+2. **Global ranking**: root→node 경로의 confidence 곱 = **global acceptance probability**
+   ```
+   P_global(node) = ∏(confidence[i]) for i in path(root → node)
+   ```
+3. **Selection**: 전체 node 중 P_global top-k 선택 → budget 내 최적 tree
+4. **결과**: 확신 높은 path에 budget 집중, 불확실한 branch 제거
+
+**vs 고정 tree**:
+- 고정: 매 depth에서 균일 branching → budget 낭비 (확신 낮은 branch도 확장)
+- EAGLE-2: **context-aware** → 같은 budget에서 expected acceptance length 최대화
+
+**성능**: EAGLE-1 대비 +20-40%, 3.05-4.26x speedup
+
+**코드**: github.com/SafeAILab/EAGLE (EAGLE-1/2/3 통합)
+
+### 1.3 EAGLE-3 (NeurIPS 2025)
+
+**핵심**: Training-time rollout으로 feature prediction 개선. 
+- Low/mid/high-level semantic feature fusion
+- Training 시 실제 decoding을 시뮬레이션
+- **Speedup**: 3.0-6.5x, EAGLE-2 대비 추가 +20-40%
+
+### EAGLE 적용성 분석 (우리 SpecEdge에)
+
+| 측면 | EAGLE 원본 | 우리에 적용 시 |
+|------|-----------|-------------|
+| Draft model | Same model feature head | **별도 1.7B model** (이미 있음) |
+| Feature extraction | 2nd-top-layer feature | 1.7B softmax/logits (이미 있음) |
+| Well-calibrated? | ✅ EAGLE head가 calibrated | **확인 필요** (1.7B softmax → acceptance rate 근사?) |
+| Dynamic tree | Global confidence ranking | **_grow_tree 수정** → global ranking으로 전환 |
+| Server 변경 | 없음 | **없음** (tree 구조만 바뀜, verify 로직 동일) |
+| 학습 필요 | EAGLE head 학습 (EAGLE-1/3) | **없음** (EAGLE-2 방식은 학습 불필요) |
+
+**코드 분석 (2026-04-17)**: EAGLE repo clone 후 `eagle/model/cnets.py:670-827` (`topK_genrate()`) 분석.
+
+EAGLE-2 핵심 알고리즘:
+```python
+for depth in range(max_depth):
+    cu_scores = topk_p + scores[:, None]     # parent + child cumulative logprob
+    topk_cs = torch.topk(cu_scores.view(-1), top_k)  # global top-k per depth
+    scores = topk_cs.values                   # 다음 depth용
+    input_hidden = out_hidden[:, selected]    # 선택된 parent만 forward!
+```
+
+**SpecEdge 비교**: `_get_next_beams`가 이미 cumulative logprob global ranking 사용. 차이점:
+1. EAGLE-2: depth별 iterative prune → 선택된 parent만 forward → draft fwd 절약
+2. 우리: 모든 CANDIDATE forward → 나중에 trim (post-hoc)
+
+**실험 결과**:
+- Naive confidence 구현 (v1): GSM8K 47.7 vs baseline 49.7 (-4.0%) — 추가 compute overhead
+- Depth별 prune 구현 (v2): GSM8K 46.2 vs baseline ~47 — prune trigger 안 됨 (candidates 이미 5개)
+
+**SpecBench 256 추가 테스트**: EAGLE-2 prune → 29.6 t/s (BL 35.2, **-16%**).
+- Accept 4.2→4.4 약간 개선, draft 53→50ms 약간 빨라짐
+- **BUT target_e2e 66.8→97.1ms (+45%)** — proactive draft가 92ms로 폭증
+- Prune이 tree shape 바꿈 → proactive leaf 탐색 비용 증가 + match rate 하락
+- **EAGLE-2 prune과 proactive가 상충**: tree 최적화가 proactive를 느리게 만듦
+
+**결론: SpecEdge의 proactive가 EAGLE의 feature head 역할을 대체하고 있어, tree 구조 변경이 proactive와 충돌. 현 아키텍처에서 tree shape 최적화는 역효과.**
+
+**근본 차이 발견 (코드 분석)**:
+EAGLE의 `topK_genrate`는 **1-layer lightweight head** (`LlamaDecoderLayeremb`, ~2ms/fwd)로 tree 전체를 생성. depth 7 × top_k 10 = 70+ candidates 탐색해도 ~10ms.
+우리는 **full 1.7B draft model** (~15ms/fwd)로 tree 생성. depth 4 × top_k 5가 한계 (~60ms).
+
+EAGLE-2의 dynamic tree가 효과있는 이유: head가 저렴해서 aggressive pruning/exploration의 cost가 무시 가능. 우리 아키텍처에서 tree shape 최적화는 **full model fwd cost에 의해 제한됨**.
+
+**적용 방향**: tree shape 변경이 아니라, **lightweight head 학습** (EAGLE-3 style)이 필요. 이건 training effort가 큰 장기 과제.
+
+**적용 우선순위: 장기 (lightweight head 학습 필요)**
+
+---
+
+## 2. Medusa (NeurIPS 2024)
+
+**핵심**: LLM에 **extra decoding head** (MLP) 추가하여 k개 future position 동시 예측.
+
+- Head 1: 다음 1번째 token 예측
+- Head 2: 다음 2번째 token 예측 (1번째 건너뛰고)
+- ...
+- Head k: 다음 k번째 token 예측
+
+**Tree 구조**: 각 head의 top-p predictions → **Cartesian product** → fully connected tree
+- 장점: single forward로 여러 position 동시 예측
+- 단점: Cartesian product → tree 크기 폭발 (비효율), context 없는 independent prediction
+
+**성능**: 2-3x speedup
+
+**한계**: 
+- Extra head 학습 필요 (self-distillation 가능)
+- Tree가 fully connected → nonsensical sequence 포함 → budget 낭비
+- EAGLE-2보다 느림 (context 무시)
+
+---
+
+## 3. OPT-Tree (TACL 2025)
+
+**핵심**: **최적 tree 구조**를 수학적으로 도출. Acceptance probability 기반으로 expected acceptance length를 최대화하는 tree 구조 탐색.
+
+**알고리즘**:
+1. Draft model로 각 node의 acceptance probability 추정
+2. Dynamic programming으로 budget 제약 하에 expected acceptance length 최대화
+3. 매 step tree 구조가 바뀜
+
+**vs EAGLE-2**:
+- EAGLE-2: greedy global ranking (approximate)
+- OPT-Tree: DP 기반 optimal (exact)
+- OPT-Tree가 이론적으로 우수하나, DP overhead 존재
+
+**성능**: Vanilla AR 대비 최대 3.2x speedup
+
+---
+
+## 4. Speculative Speculative Decoding — SSD (ICLR 2026)
+
+**핵심**: Drafting과 verification을 **완전 병렬화**. Verification 기다리는 동안 다음 round의 speculation을 미리 준비.
+
+**기존 SD의 serial dependency**:
+```
+Round T:  [draft] → send → [verify] → recv → [draft] → send → ...
+                                              ↑ verify 결과 알아야 다음 draft 가능
+```
+Draft는 verify 결과 (몇 개 accept? bonus token?) 를 알아야 다음 tree의 시작점을 결정.
+
+**SSD의 해결**:
+```
+Round T:     [draft T] → send → [verify T] → recv
+Round T+1:                [pre-speculate for multiple outcomes] → cache
+                          결과 도착 → cache hit → 즉시 반환!
+```
+
+**Speculation Cache 메커니즘**:
+1. Verify 기다리는 동안 "결과가 이럴 것이다" **여러 가능성 예측**
+2. 각 가능성에 대해 **다음 round tree를 미리 빌드** → cache 저장
+3. 실제 verify 결과 도착 → cache에서 matching speculation 선택 → **drafting overhead = 0**
+
+**예시** (5 tokens drafted):
+- Case A: 5개 accept + bonus "the" → cache에 "the"부터 tree 준비
+- Case B: 3개 accept + bonus "a" → cache에 "a"부터 tree 준비  
+- Case C: 0개 accept + bonus "However" → cache에 "However"부터 tree 준비
+- 실제 결과가 Case A이면 → 즉시 해당 tree 전송
+
+**핵심 트레이드오프**: cache에 몇 개 outcome 준비할지
+- 많이 준비 → hit rate↑ but 각 tree 작아짐 (compute 분산)
+- 적게 준비 → 각 tree 크지만 miss rate↑
+
+**Geometric fan-out**: acceptance 높은 outcome (전부 accept)부터 우선 준비.
+대부분 acceptance가 높으니 (Qwen3 1.7B/14B accept 5-9) hit rate 높을 것.
+
+**Saguaro 구현의 3가지 최적화**:
+1. **Geometric fan-out**: outcome 우선순위화
+2. **Saguaro sampling**: bonus token 예측 쉽게 만드는 residual distribution 조작
+3. **Fallback**: cache miss 시 low-latency backup speculator로 전환
+
+**성능**: Llama-3.1 70B/1B에서 평균 4.68x (AR 대비), 1.58x (SD 대비)
+
+**우리 SpecEdge에 적용 시**:
+- 현재 proactive = **1개 outcome만** (best leaf continuation). SSD = **여러 outcome 동시 준비**
+- **RTT 클수록 유리** — 기다리는 시간 길면 더 많은 outcome 준비 가능. Edge-cloud가 SSD에 오히려 유리
+- Top-3 likely outcomes × tree 각각 = 3개 tree 동시 빌드. Hit → 즉시 전송, miss → 일반 draft
+- KV cache를 outcome별로 snapshot 필요
+- **구현 복잡도 높음** — cache 관리, 여러 branch 동시 draft, KV snapshot
+
+**코드**: github.com/tanishqkumar/ssd
+
+---
+
+## 5. 기타 최신 기법
+
+### 5.1 Variational Speculative Decoding — VSD (2026)
+
+- EAGLE-3보다 acceptance length +9.6% 향상
+- Token likelihood가 아닌 **sequence acceptance probability** 최적화
+- Training 필요
+
+### 5.2 PEARL: Parallel Speculative Decoding (ICLR 2025)
+
+- Cache-pipelining으로 draft와 verify를 GPU간 병렬화
+- Adaptive draft length 조절
+- Edge-cloud에도 적용 가능 (별도 hardware)
+
+### 5.3 HiSpec: Hierarchical Speculative Decoding (2025)
+
+- 여러 크기의 draft model 계층적 사용
+- Smaller draft → rough prediction → larger draft → refined → target verify
+
+### 5.4 TurboSpec (UC Berkeley, 2025)
+
+- Closed-loop control system: goodput metric 기반
+- Offline profiling + online feedback → runtime 파라미터 자동 조절
+- Batching과 speculation 간 tradeoff 최적화
+
+---
+
+## 6. SpecEdge 적용 계획
+
+### 즉시 적용 가능 (학습 불필요)
+
+#### EAGLE-2 Style Dynamic Tree
+
+**현재**: `_grow_tree`에서 매 depth top-k branching → trim by logprob
+**변경**: Global confidence ranking → budget 내 최적 allocation
+
+```
+현재 flow:
+  for depth in range(max_beam_len):
+    candidates = get_candidates()  # all CANDIDATE nodes
+    logits = draft_forward(candidates)
+    next_beams = top_k(logits, k=branch_width)  # per-depth top-k
+    tree.add(next_beams)
+  trim_by_budget(max_budget)  # cut to 32
+
+EAGLE-2 flow:
+  # 1단계: 전체 expansion (budget 무시하고 모든 가능한 node 생성)
+  for depth in range(max_beam_len):
+    candidates = get_candidates()
+    logits = draft_forward(candidates)
+    all_beams = top_k(logits, k=branch_width)
+    # 각 beam에 global_confidence = parent_conf × beam_conf 기록
+    tree.add(all_beams, global_confidence=...)
+  
+  # 2단계: Global ranking으로 budget 할당
+  all_nodes = tree.get_all_non_prefix()
+  top_budget = all_nodes.sort_by(global_confidence)[:max_budget]
+  tree.keep_only(top_budget)  # 확신 높은 path에 집중
+```
+
+**기대 효과**:
+- 같은 budget (32)에서 expected acceptance length 증가
+- Uncertain branch 제거 → confident path에 budget 집중
+- Server/proactive 변경 없음
+- Draft fwd 횟수 동일 (depth는 같으니까)
+
+**확인 필요**:
+- 1.7B softmax confidence가 acceptance rate와 calibrated한지 (EAGLE-2의 핵심 가정)
+- 현재 data로 확인 가능: per-node softmax vs actual acceptance 상관관계
+
+### 중기 적용 (약간의 구현)
+
+#### SSD-Style Multi-Speculation Cache
+
+- Proactive에서 **top-2~3 verification 결과** 각각에 대해 tree 미리 빌드
+- Verification 결과에 따라 matching cache 선택
+- Hit rate: acceptance rate^k (5 tokens accepted = 확률 높음)
+- Miss: 현재와 동일 (새로 draft)
+
+### 장기 적용 (학습 필요)
+
+#### EAGLE-3 Style Feature Head
+
+- 1.7B에 lightweight head 추가 → multi-level feature fusion
+- Training-time rollout으로 학습
+- 별도 학습 데이터 + GPU 시간 필요
+
+---
+
+## 7. 결론: "Tree가 오래됐다" 에 대한 답변
+
+현재 SpecEdge의 tree는 SpecInfer (2023) 기반 고정 구조. 최신 방법과의 gap:
+
+| 측면 | SpecEdge (현재) | SOTA (EAGLE-2/3) | Gap |
+|------|----------------|-------------------|-----|
+| Tree 구조 | 고정 (depth×width) | **Dynamic (confidence-aware)** | 큼 |
+| Budget 효율 | Uniform allocation | **Optimal allocation** | 큼 |
+| Draft quality | 별도 1.7B model | Feature extrapolation | 다른 접근 |
+| Adaptive depth | ✅ (proactive, RTT 기반) | ✅ (EAGLE-2 confidence) | 유사 |
+| Edge-cloud | ✅ (unique) | ❌ (same-node만) | **우리 강점** |
+
+**대응 전략**:
+1. **EAGLE-2 dynamic tree 적용** — 학습 불필요, 구현 간단, tree 구조만 교체
+2. **논문에서**: "우리의 기여는 edge-cloud SD에서의 adaptive routing이며, tree 구조는 EAGLE-2와 같은 최신 기법으로 교체 가능한 orthogonal component" 로 포지셔닝
+3. **실험**: EAGLE-2 tree + adaptive proactive + offload → 전체 시스템 성능
+
+---
+
+## 8. 추가 유망 기법 (2025-2026)
+
+### 8.1 PEARL: Pre-Verify + Post-Verify (ICLR 2025) ⭐⭐⭐
+
+**핵심**: Draft와 verify의 idle time 제거.
+
+**Pre-verify**: Draft 중에 첫 draft token을 **미리 verify** 시작.
+- Draft model이 token 2-N 만드는 동안 target model이 token 1 verify
+- Rejection 빨리 감지 → draft 조기 중단 → wasted draft 감소
+
+**Post-verify**: Verify 중에 draft model이 **추가 tokens 계속 생성**.
+- → **SpecEdge proactive와 동일 개념** (이미 구현됨)
+
+**우리에 적용**: Pre-verify가 새로움 — draft 시작 시 첫 token 서버에 미리 전송 → draft 중 RTT 겹침 → rejection이면 draft 조기 중단.
+
+**코드**: github.com/smart-lty/ParallelSpeculativeDecoding (Apache 2.0)
+
+### 8.2 Block Verification (ICLR 2025) ⭐⭐
+
+**핵심**: Token-by-token verify → **block 단위 jointly verify** → +5-8% wall-clock.
+- Lossless, 구현 간단, "never worse than token-level" 보장
+
+**우리에 적용**: acceptance criterion만 수정. Tree의 여러 path를 jointly 평가.
+
+**논문**: arxiv.org/abs/2403.10444
+
+### 8.3 Early Exit Edge-Cloud Decoding (SEC 2025) ⭐⭐⭐
+
+**핵심**: Server target model에 **early exit layer** 추가 → 중간 결과 먼저 반환 → RTT 효과적 절반.
+- 35% latency 감소 + 11% preemptive drafting 향상
+
+**우리에 적용**: Early exit → proactive에 더 정확한 hint → match rate↑.
+
+**논문**: arxiv.org/abs/2505.21594
+
+### 8.4 Sparse Verification (2025) ⭐⭐
+
+**핵심**: Verify 단계에서 attention/FFN sparsify → verify cost 30-50% 감소.
+
+**논문**: arxiv.org/abs/2512.21911
+
+## 9. 적용 우선순위 (SpecEdge 기준)
+
+| 순위 | 방법 | 기대효과 | 난이도 | Open Source | Proactive 호환 |
+|------|------|----------|--------|------------|---------------|
+| 1 | **PEARL pre-verify** | +5-15% | Medium | ✅ GitHub | ✅ Complementary |
+| 2 | **Block verification** | +5-8% | Low | 논문 | ✅ 독립적 |
+| 3 | **Early exit edge-cloud** | +15-30% @RTT | High | 논문 | ✅ Complementary |
+| 4 | **Sparse verification** | +10-20% server | High | 논문 | ⚠️ CUDA graph 호환 |
+| 5 | **SSD fan-out (proactive 확장)** | +10-20% | Medium | ✅ GitHub | ✅ Proactive 확장 |
+
+**코드 분석 결과 (SSD repo: github.com/tanishqkumar/ssd)**:
+- SSD는 별도 GPU에서 NCCL 통신, SpecEdge는 gRPC — 다르지만 개념 동일
+- `async_fan_out`: 여러 verification outcome에 대해 미리 speculation 준비 → cache hit
+- `cache_key = (accepted_len, recovery_token)` → match하면 즉시 반환
+- **Proactive 1개 → fan-out N개로 확장하면 match rate↑, network RTT에 compute 숨겨짐**
+- 우리 환경 (edge-cloud, RTT 50-100ms)이 fan-out에 **오히려 유리** — RTT 동안 여러 outcome 준비 가능
+
+**Sparse verification**: 코드 미공개 (2025.12 논문). 개념은 verify 단계 attention/FFN sparsify.
+
+**Block verification**: 우리 tree-based SD는 이미 tree 전체를 한 forward로 처리 → block verify 이미 적용됨. 추가 이득 없음.
+
+## 10. 실험 결과 (SpecEdge 적용 시도)
+
+### EAGLE-2 Tree Shape 최적화 — 실패
+
+EAGLE-2 dynamic tree (confidence-based global ranking) 구현 시도.
+
+| 시도 | GSM8K t/s | vs BL | 원인 |
+|------|----------|-------|------|
+| Naive confidence v1 | 47.7 | -4.0% | softmax overhead |
+| Depth-prune v2 | 46.2 | ~-2% | prune 불필요 (candidates 이미 5개) |
+| SpecBench depth-prune | 29.6 | -16% | proactive cost 45%↑ (tree shape 변경이 proactive 충돌) |
+
+**근본 원인**: EAGLE head = 1-layer (~3.5ms/fwd), SpecEdge = full 1.7B (~15ms/fwd). Tree 탐색 비용이 다름.
+
+### Proactive Fan-out — throughput-neutral
+
+Top-3 alternative bonus tokens 추적, match 시 proactive enable.
+
+| 방식 | GSM8K +25ms t/s | vs BL | Fan matches |
+|------|----------------|-------|-------------|
+| Observation only (no reserve) | 40.4 | +0.7% | 43/218 (20%) |
+| Sequential tree build (20ms reserve) | 37.1 | -7.5% | 2 tree matches |
+| Sequential tree build (40ms reserve) | 30.9 | -23% | 41 tree matches |
+| True baseline (main) | 42.2 | — | — |
+
+**근본 한계**: Single edge GPU에서 primary + alternative time-share → primary depth 손실 > fan-out 이득.
+
+### Draft Cost 분석 (0ms latency)
+
+| Component | Time | % of Cycle |
+|-----------|------|-----------|
+| Draft (1.7B, depth 4) | 35ms | 34% |
+| Server verify (14B) | 39ms | 38% |
+| Client wait/overhead | 28ms | 28% |
+| **Total cycle** | **101ms** | |
+
+EAGLE head (3.5ms)면 draft 34%→3% → cycle 70ms → **+44% throughput** (0ms latency).
+
+### beam_len sweep (draft cost 시뮬레이션) — pending
+
+beam_len=4 (baseline), beam_len=2, beam_len=1로 draft cost 감소 효과 측정 중.
+
+---
+
+## 11. 전체 결론
+
+**현 아키텍처 (full 1.7B draft + proactive)에서 throughput 개선 여지 거의 없음.**
+
+시도한 모든 접근:
+1. Phase A offload + rollback → 실패 (gap reject)
+2. Dynamic budget → 실패 (proactive overlap)
+3. EAGLE-2 tree shape → 실패 (proactive 충돌, 1.7B 비쌈)
+4. Fan-out → 실패 (budget 분할 손실)
+5. KV copy 최적화 → neutral (이미 빠름)
+
+**근본 원인**: Proactive adaptive가 이미 RTT + draft cost를 잘 활용하고 있어 추가 최적화 공간 없음.
+
+**실질적 개선 방향**:
+1. **EAGLE-style lightweight head** (1 layer, ~3.5ms) → draft cost 4x↓ → 0ms에서 +44%
+2. **다른 model pair** (acceptance 낮은) → tree 최적화 여지 있음
+3. **Server-side 최적화** (sparse verify, early exit) → verify cost 줄임
+
+---
+
+## References
+
+- EAGLE-1: Li et al., ICML 2024, github.com/SafeAILab/EAGLE
+- EAGLE-2: Li et al., EMNLP 2024, arXiv:2406.16858
+- EAGLE-3: Li et al., NeurIPS 2025, arXiv:2503.01840
+- Medusa: Cai et al., NeurIPS 2024
+- OPT-Tree: TACL 2025, arXiv:2406.17276
+- SSD (Saguaro): Kumar et al., ICLR 2026, arXiv:2603.03251
+- VSD: arXiv:2602.05774
+- PEARL: ICLR 2025, github.com/smart-lty/ParallelSpeculativeDecoding
+- TurboSpec: UC Berkeley EECS 2025
+- SpecInfer: Miao et al., OSDI 2023

@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 480" font-family="Arial, Helvetica, sans-serif">
+  <rect width="1400" height="480" fill="white"/>
+
+  <!-- Title -->
+  <text x="700" y="35" text-anchor="middle" font-size="24" font-weight="bold" fill="#333">D'. Server-First Probe → Edge-Only → Return to Server (Gap Verify)</text>
+  <text x="700" y="58" text-anchor="middle" font-size="14" fill="#888">Intra-query bidirectional switching with gap token verification</text>
+
+  <!-- ============================================================ -->
+  <!-- Timeline Labels -->
+  <!-- ============================================================ -->
+  <text x="40" y="105" font-size="13" font-weight="bold" fill="#E65100">Edge</text>
+  <text x="40" y="145" font-size="13" font-weight="bold" fill="#3F51B5">Server</text>
+
+  <!-- ============================================================ -->
+  <!-- Phase B1: Server-Verified (SpecEdge normal) -->
+  <!-- ============================================================ -->
+  <text x="180" y="80" text-anchor="middle" font-size="13" font-weight="bold" fill="#3F51B5">Phase B (server-assisted)</text>
+
+  <!-- Step 1 -->
+  <rect x="80" y="92" width="22" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="104" y="92" width="40" height="22" rx="3" fill="#AB47BC"/>
+  <rect x="104" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+  <rect x="131" y="132" width="18" height="22" rx="3" fill="#2196F3"/>
+  <rect x="151" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+
+  <!-- Step 2 -->
+  <rect x="178" y="92" width="14" height="22" rx="3" fill="#8BC34A"/>
+  <rect x="194" y="92" width="40" height="22" rx="3" fill="#AB47BC"/>
+  <rect x="194" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+  <rect x="221" y="132" width="18" height="22" rx="3" fill="#2196F3"/>
+  <rect x="241" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+
+  <!-- Step 3 -->
+  <rect x="268" y="92" width="14" height="22" rx="3" fill="#8BC34A"/>
+  <rect x="284" y="92" width="40" height="22" rx="3" fill="#AB47BC"/>
+  <rect x="284" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+  <rect x="311" y="132" width="18" height="22" rx="3" fill="#2196F3"/>
+  <rect x="331" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+
+  <!-- B→A offload line -->
+  <line x1="365" y1="78" x2="365" y2="165" stroke="#D32F2F" stroke-width="2.5" stroke-dasharray="6,3"/>
+  <text x="365" y="175" text-anchor="middle" font-size="11" font-weight="bold" fill="#D32F2F">B→A offload</text>
+  <text x="365" y="187" text-anchor="middle" font-size="9" fill="#D32F2F">cumul_softmax ≥ 0.93</text>
+  <text x="365" y="198" text-anchor="middle" font-size="9" fill="#D32F2F">AND step ≥ min_tokens</text>
+
+  <!-- ============================================================ -->
+  <!-- Phase A: Edge-Only (gap tokens generated) -->
+  <!-- ============================================================ -->
+  <text x="480" y="80" text-anchor="middle" font-size="13" font-weight="bold" fill="#E65100">Phase A (edge-only)</text>
+
+  <rect x="375" y="92" width="20" height="22" rx="3" fill="#FF7043"/>
+  <rect x="397" y="92" width="20" height="22" rx="3" fill="#FF7043"/>
+  <rect x="419" y="92" width="20" height="22" rx="3" fill="#FF7043"/>
+  <rect x="441" y="92" width="20" height="22" rx="3" fill="#FF7043"/>
+  <rect x="463" y="92" width="20" height="22" rx="3" fill="#FF7043"/>
+  <rect x="485" y="92" width="20" height="22" rx="3" fill="#FF7043"/>
+  <rect x="507" y="92" width="20" height="22" rx="3" fill="#FF7043"/>
+  <rect x="529" y="92" width="20" height="22" rx="3" fill="#FF7043"/>
+
+  <!-- Gap tokens label -->
+  <path d="M375,120 L375,128 L549,128 L549,120" fill="none" stroke="#E65100" stroke-width="1.5"/>
+  <text x="462" y="140" text-anchor="middle" font-size="11" fill="#E65100" font-weight="bold">gap tokens (1.7B greedy)</text>
+
+  <!-- Server idle -->
+  <rect x="375" y="132" width="174" height="22" rx="4" fill="#F5F5F5" stroke="#DDD" stroke-width="1"/>
+  <text x="462" y="147" text-anchor="middle" font-size="10" fill="#AAA">server idle</text>
+
+  <!-- A→B return line -->
+  <line x1="558" y1="78" x2="558" y2="165" stroke="#2E7D32" stroke-width="2.5" stroke-dasharray="6,3"/>
+  <text x="558" y="175" text-anchor="middle" font-size="11" font-weight="bold" fill="#2E7D32">A→B return</text>
+  <text x="558" y="187" text-anchor="middle" font-size="9" fill="#2E7D32">cumul_softmax &lt; 0.93</text>
+  <text x="558" y="198" text-anchor="middle" font-size="9" fill="#2E7D32">OR edge_tokens ≥ 30</text>
+
+  <!-- ============================================================ -->
+  <!-- Gap Verify: combined CUDA graph forward -->
+  <!-- ============================================================ -->
+  <text x="680" y="80" text-anchor="middle" font-size="13" font-weight="bold" fill="#7B1FA2">Gap Verify + Tree Forward</text>
+
+  <!-- Edge: send gap+tree -->
+  <rect x="568" y="92" width="22" height="22" rx="3" fill="#4CAF50"/>
+  <text x="579" y="107" text-anchor="middle" font-size="8" fill="white" font-weight="bold">D</text>
+
+  <!-- Edge waits (proactive) -->
+  <rect x="592" y="92" width="60" height="22" rx="3" fill="#AB47BC"/>
+
+  <!-- Server: network + single combined forward + network -->
+  <rect x="592" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+  <!-- Single CUDA graph forward: gap+tree together -->
+  <rect x="619" y="132" width="30" height="22" rx="2" fill="#7B1FA2"/>
+  <text x="634" y="147" text-anchor="middle" font-size="8" fill="white" font-weight="bold">fwd</text>
+  <rect x="651" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+
+  <!-- Label for combined forward -->
+  <text x="636" y="163" text-anchor="middle" font-size="9" fill="#7B1FA2" font-weight="bold">gap+tree single CUDA graph</text>
+
+  <!-- ============================================================ -->
+  <!-- Phase B2: Back to server-verified -->
+  <!-- ============================================================ -->
+  <text x="810" y="80" text-anchor="middle" font-size="13" font-weight="bold" fill="#3F51B5">Phase B (resumed)</text>
+
+  <!-- Accept/reject result → continue Phase B -->
+  <rect x="680" y="92" width="14" height="22" rx="3" fill="#8BC34A"/>
+  <rect x="696" y="92" width="40" height="22" rx="3" fill="#AB47BC"/>
+  <rect x="696" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+  <rect x="723" y="132" width="18" height="22" rx="3" fill="#2196F3"/>
+  <rect x="743" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+
+  <rect x="770" y="92" width="14" height="22" rx="3" fill="#8BC34A"/>
+  <rect x="786" y="92" width="40" height="22" rx="3" fill="#AB47BC"/>
+  <rect x="786" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+  <rect x="813" y="132" width="18" height="22" rx="3" fill="#2196F3"/>
+  <rect x="833" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+
+  <!-- Second offload -->
+  <line x1="868" y1="78" x2="868" y2="165" stroke="#D32F2F" stroke-width="2" stroke-dasharray="5,3"/>
+  <text x="868" y="175" text-anchor="middle" font-size="10" font-weight="bold" fill="#D32F2F">B→A</text>
+  <text x="868" y="186" text-anchor="middle" font-size="8" fill="#D32F2F">sm ≥ 0.93</text>
+
+  <!-- Phase A again -->
+  <rect x="878" y="92" width="18" height="22" rx="3" fill="#FF7043"/>
+  <rect x="898" y="92" width="18" height="22" rx="3" fill="#FF7043"/>
+  <rect x="918" y="92" width="18" height="22" rx="3" fill="#FF7043"/>
+  <rect x="938" y="92" width="18" height="22" rx="3" fill="#FF7043"/>
+  <rect x="958" y="92" width="18" height="22" rx="3" fill="#FF7043"/>
+
+  <rect x="878" y="132" width="98" height="22" rx="4" fill="#F5F5F5" stroke="#DDD" stroke-width="1"/>
+  <text x="927" y="147" text-anchor="middle" font-size="9" fill="#AAA">idle</text>
+
+  <!-- Return again -->
+  <line x1="984" y1="78" x2="984" y2="165" stroke="#2E7D32" stroke-width="2" stroke-dasharray="5,3"/>
+  <text x="984" y="175" text-anchor="middle" font-size="8" fill="#2E7D32">A→B</text>
+
+  <text x="1000" y="107" font-size="14" fill="#888">...</text>
+
+  <!-- ============================================================ -->
+  <!-- Key Properties Box -->
+  <!-- ============================================================ -->
+  <rect x="50" y="210" width="640" height="130" rx="10" fill="#E8F5E9" stroke="#2E7D32" stroke-width="1.5"/>
+  <text x="70" y="235" font-size="15" font-weight="bold" fill="#2E7D32">Key Properties</text>
+  <text x="70" y="258" font-size="13" fill="#333">1. Bidirectional: B → A → B → A → B... (multiple round trips per query)</text>
+  <text x="70" y="278" font-size="13" fill="#333">2. Gap verify: server checks gap tokens in single CUDA graph forward (extended mode)</text>
+  <text x="70" y="298" font-size="13" fill="#333">3. Accuracy-preserving: diverged gap tokens rolled back + corrected by 14B</text>
+  <text x="70" y="318" font-size="13" fill="#333">4. Phase A is latency-free: edge-only, no server RTT → benefits grow with latency</text>
+
+  <!-- ============================================================ -->
+  <!-- Results Box -->
+  <!-- ============================================================ -->
+  <rect x="710" y="210" width="640" height="130" rx="10" fill="#FFF3E0" stroke="#E65100" stroke-width="1.5"/>
+  <text x="730" y="235" font-size="15" font-weight="bold" fill="#E65100">Results (SpecBench, proactive included)</text>
+  <text x="730" y="260" font-size="13" fill="#333">0ms latency:     baseline 39.6 t/s  vs  rollback 38.3 t/s  (-3.3%)</text>
+  <text x="730" y="282" font-size="13" font-weight="bold" fill="#2E7D32">+50ms latency:   baseline 37.3 t/s  vs  rollback 38.4 t/s  (+2.8%)</text>
+  <text x="730" y="304" font-size="13" font-weight="bold" fill="#2E7D32">+100ms latency:  baseline 36.9 t/s  vs  rollback 38.3 t/s  (+3.8%)</text>
+  <text x="730" y="326" font-size="12" fill="#888">Break-even at ~40ms additional latency (SpecBench)</text>
+
+  <!-- ============================================================ -->
+  <!-- Legend -->
+  <!-- ============================================================ -->
+  <rect x="50" y="360" width="1300" height="30" rx="6" fill="#FAFAFA" stroke="#EEE" stroke-width="1"/>
+  <rect x="70" y="368" width="14" height="14" rx="3" fill="#4CAF50"/>
+  <text x="88" y="380" font-size="11" fill="#333">Draft</text>
+  <rect x="130" y="368" width="14" height="14" rx="3" fill="#AB47BC"/>
+  <text x="148" y="380" font-size="11" fill="#333">Proactive</text>
+  <rect x="210" y="368" width="14" height="14" rx="3" fill="#2196F3"/>
+  <text x="228" y="380" font-size="11" fill="#333">Verify</text>
+  <rect x="280" y="368" width="14" height="14" rx="3" fill="#FFE082"/>
+  <text x="298" y="380" font-size="11" fill="#333">Network</text>
+  <rect x="360" y="368" width="14" height="14" rx="3" fill="#FF7043"/>
+  <text x="378" y="380" font-size="11" fill="#333">Edge-Only (gap tokens)</text>
+  <rect x="510" y="368" width="14" height="14" rx="3" fill="#7B1FA2"/>
+  <text x="528" y="380" font-size="11" fill="#333">Gap+Tree Verify (single fwd)</text>
+  <rect x="610" y="368" width="14" height="14" rx="3" fill="#E0E0E0" stroke="#999" stroke-width="1"/>
+  <text x="628" y="380" font-size="11" fill="#333">Server Idle</text>
+
+  <!-- Bottom -->
+  <text x="700" y="420" text-anchor="middle" font-size="15" font-weight="bold" fill="#333">vs Original D: now returns to server when confidence drops → accuracy preserved</text>
+  <text x="700" y="445" text-anchor="middle" font-size="13" fill="#555">Gap tokens verified by 14B in single CUDA graph forward (extended mode) — no separate batch forward overhead</text>
+  <text x="700" y="465" text-anchor="middle" font-size="13" fill="#2E7D32" font-weight="bold">At +100ms latency: +3.8% throughput gain over baseline while maintaining 14B accuracy</text>
+
+</svg>

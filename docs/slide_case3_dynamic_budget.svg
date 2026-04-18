@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 420" font-family="Arial, Helvetica, sans-serif">
+  <rect width="1400" height="420" fill="white"/>
+
+  <!-- Title -->
+  <text x="700" y="35" text-anchor="middle" font-size="24" font-weight="bold" fill="#333">Dynamic Budget: Bigger Tree When Confident</text>
+  <text x="700" y="58" text-anchor="middle" font-size="14" fill="#888">cumul_softmax >= 0.93 → beam_len 4→8, budget 32→64, same CUDA graph cost</text>
+
+  <!-- ============================================================ -->
+  <!-- Timeline Labels -->
+  <!-- ============================================================ -->
+  <text x="40" y="105" font-size="13" font-weight="bold" fill="#E65100">Edge</text>
+  <text x="40" y="145" font-size="13" font-weight="bold" fill="#3F51B5">Server</text>
+
+  <!-- ============================================================ -->
+  <!-- Normal Steps (budget=32, depth=4) -->
+  <!-- ============================================================ -->
+  <text x="200" y="80" text-anchor="middle" font-size="13" font-weight="bold" fill="#888">Normal (sm &lt; 0.93)</text>
+
+  <!-- Step 1: small tree -->
+  <rect x="80" y="92" width="18" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="100" y="92" width="18" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="120" y="92" width="18" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="140" y="92" width="18" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="160" y="92" width="40" height="22" rx="3" fill="#AB47BC"/>
+  <rect x="160" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+  <rect x="187" y="132" width="18" height="22" rx="3" fill="#2196F3"/>
+  <rect x="207" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+
+  <!-- Label: depth=4, 32 tokens -->
+  <text x="120" y="128" text-anchor="middle" font-size="9" fill="#666">depth=4</text>
+  <text x="120" y="138" text-anchor="middle" font-size="9" fill="#666">budget=32</text>
+
+  <!-- Step 2 -->
+  <rect x="235" y="92" width="14" height="22" rx="3" fill="#8BC34A"/>
+  <rect x="251" y="92" width="14" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="267" y="92" width="14" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="283" y="92" width="14" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="299" y="92" width="14" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="315" y="92" width="40" height="22" rx="3" fill="#AB47BC"/>
+  <rect x="315" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+  <rect x="342" y="132" width="18" height="22" rx="3" fill="#2196F3"/>
+  <rect x="362" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+
+  <!-- Confidence threshold line -->
+  <line x1="400" y1="78" x2="400" y2="165" stroke="#FF9800" stroke-width="2.5" stroke-dasharray="6,3"/>
+  <text x="400" y="175" text-anchor="middle" font-size="11" font-weight="bold" fill="#FF9800">sm >= 0.93</text>
+
+  <!-- ============================================================ -->
+  <!-- Boosted Steps (budget=64, depth=8) -->
+  <!-- ============================================================ -->
+  <text x="620" y="80" text-anchor="middle" font-size="13" font-weight="bold" fill="#1565C0">Boosted (sm >= 0.93)</text>
+
+  <!-- Step 3: bigger tree (depth=8) — more draft blocks -->
+  <rect x="410" y="92" width="12" height="22" rx="3" fill="#8BC34A"/>
+  <rect x="424" y="92" width="12" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="438" y="92" width="12" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="452" y="92" width="12" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="466" y="92" width="12" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="480" y="92" width="12" height="22" rx="3" fill="#1565C0"/>
+  <rect x="494" y="92" width="12" height="22" rx="3" fill="#1565C0"/>
+  <rect x="508" y="92" width="12" height="22" rx="3" fill="#1565C0"/>
+  <rect x="522" y="92" width="12" height="22" rx="3" fill="#1565C0"/>
+  <rect x="536" y="92" width="60" height="22" rx="3" fill="#AB47BC"/>
+
+  <!-- Server: same verify time (CUDA graph 66 ≈ graph 33) -->
+  <rect x="536" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+  <rect x="563" y="132" width="18" height="22" rx="3" fill="#7B1FA2"/>
+  <text x="572" y="147" text-anchor="middle" font-size="7" fill="white" font-weight="bold">66</text>
+  <rect x="583" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+
+  <!-- Label: depth=8, 64 tokens -->
+  <text x="480" y="128" text-anchor="middle" font-size="9" fill="#1565C0" font-weight="bold">depth=8</text>
+  <text x="480" y="138" text-anchor="middle" font-size="9" fill="#1565C0" font-weight="bold">budget=64</text>
+
+  <!-- Step 4: still boosted -->
+  <rect x="612" y="92" width="12" height="22" rx="3" fill="#8BC34A"/>
+  <rect x="626" y="92" width="12" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="640" y="92" width="12" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="654" y="92" width="12" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="668" y="92" width="12" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="682" y="92" width="12" height="22" rx="3" fill="#1565C0"/>
+  <rect x="696" y="92" width="12" height="22" rx="3" fill="#1565C0"/>
+  <rect x="710" y="92" width="12" height="22" rx="3" fill="#1565C0"/>
+  <rect x="724" y="92" width="12" height="22" rx="3" fill="#1565C0"/>
+  <rect x="738" y="92" width="60" height="22" rx="3" fill="#AB47BC"/>
+
+  <rect x="738" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+  <rect x="765" y="132" width="18" height="22" rx="3" fill="#7B1FA2"/>
+  <text x="774" y="147" text-anchor="middle" font-size="7" fill="white" font-weight="bold">66</text>
+  <rect x="785" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+
+  <!-- Confidence drops -->
+  <line x1="820" y1="78" x2="820" y2="165" stroke="#FF9800" stroke-width="2" stroke-dasharray="5,3"/>
+  <text x="820" y="175" text-anchor="middle" font-size="10" fill="#FF9800">sm &lt; 0.93</text>
+
+  <!-- Back to normal -->
+  <text x="920" y="80" text-anchor="middle" font-size="13" font-weight="bold" fill="#888">Normal</text>
+
+  <rect x="830" y="92" width="18" height="22" rx="3" fill="#8BC34A"/>
+  <rect x="850" y="92" width="18" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="870" y="92" width="18" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="890" y="92" width="18" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="910" y="92" width="18" height="22" rx="3" fill="#4CAF50"/>
+  <rect x="930" y="92" width="40" height="22" rx="3" fill="#AB47BC"/>
+  <rect x="930" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+  <rect x="957" y="132" width="18" height="22" rx="3" fill="#2196F3"/>
+  <rect x="977" y="132" width="25" height="22" rx="3" fill="#FFE082"/>
+
+  <text x="1010" y="107" font-size="14" fill="#888">...</text>
+
+  <!-- ============================================================ -->
+  <!-- Key Properties Box -->
+  <!-- ============================================================ -->
+  <rect x="50" y="200" width="640" height="110" rx="10" fill="#E3F2FD" stroke="#1565C0" stroke-width="1.5"/>
+  <text x="70" y="225" font-size="15" font-weight="bold" fill="#1565C0">Key Properties</text>
+  <text x="70" y="248" font-size="13" fill="#333">1. No offloading — server always verifies (accuracy preserved)</text>
+  <text x="70" y="268" font-size="13" fill="#333">2. Deeper tree (depth 8) explores further along confident direction</text>
+  <text x="70" y="288" font-size="13" fill="#333">3. CUDA graph 66 ≈ graph 33 cost (GPU parallelism, same verify time)</text>
+
+  <!-- ============================================================ -->
+  <!-- Comparison Box -->
+  <!-- ============================================================ -->
+  <rect x="710" y="200" width="640" height="110" rx="10" fill="#FFF3E0" stroke="#E65100" stroke-width="1.5"/>
+  <text x="730" y="225" font-size="15" font-weight="bold" fill="#E65100">vs Phase A Offload (previous approach)</text>
+  <text x="730" y="248" font-size="13" fill="#333">Offload: edge-only AR → gap tokens 86% rejected → return RTT wasted</text>
+  <text x="730" y="268" font-size="13" fill="#333">Dynamic Budget: server still verifies → no wasted tokens, no return cost</text>
+  <text x="730" y="288" font-size="13" fill="#1565C0" font-weight="bold">Trade-off: extra draft fwd cost (depth 4→8) vs more tokens accepted/step</text>
+
+  <!-- ============================================================ -->
+  <!-- Legend -->
+  <!-- ============================================================ -->
+  <rect x="50" y="330" width="1300" height="30" rx="6" fill="#FAFAFA" stroke="#EEE" stroke-width="1"/>
+  <rect x="70" y="338" width="14" height="14" rx="3" fill="#4CAF50"/>
+  <text x="88" y="350" font-size="11" fill="#333">Draft (base)</text>
+  <rect x="170" y="338" width="14" height="14" rx="3" fill="#1565C0"/>
+  <text x="188" y="350" font-size="11" fill="#333">Draft (boosted depth)</text>
+  <rect x="310" y="338" width="14" height="14" rx="3" fill="#AB47BC"/>
+  <text x="328" y="350" font-size="11" fill="#333">Proactive</text>
+  <rect x="400" y="338" width="14" height="14" rx="3" fill="#2196F3"/>
+  <text x="418" y="350" font-size="11" fill="#333">Verify (graph 33)</text>
+  <rect x="520" y="338" width="14" height="14" rx="3" fill="#7B1FA2"/>
+  <text x="538" y="350" font-size="11" fill="#333">Verify (graph 66)</text>
+  <rect x="650" y="338" width="14" height="14" rx="3" fill="#FFE082"/>
+  <text x="668" y="350" font-size="11" fill="#333">Network</text>
+
+  <!-- Bottom text -->
+  <text x="700" y="390" text-anchor="middle" font-size="14" font-weight="bold" fill="#333">Confident → deeper speculation along same path → more tokens accepted per RTT</text>
+  <text x="700" y="410" text-anchor="middle" font-size="13" fill="#555">No accuracy loss (server always verifies), no gap tokens, no rollback overhead</text>
+
+</svg>

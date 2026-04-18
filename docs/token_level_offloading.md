@@ -534,10 +534,219 @@ Phase A + gap verify combined cost > Phase B:
 **spec decode의 acceptance rate가 높아서 per-token cost가 edge greedy보다 낮음.**
 Gap verify overhead (return당 ~50ms)가 추가되면서 E2E 느려짐.
 
+## Extended Mode 구현 (2026-04-17)
+
+### 문제: 별도 Gap Forward의 Overhead
+
+Old 구현: gap tokens를 CUDA graph 없이 별도 batch forward → **66ms overhead per return**.
+Client는 이미 gap+tree를 합쳐서 보내지만, server가 무시하고 따로 처리.
+
+### Extended Mode: Single CUDA Graph Forward
+
+서버 `grpc.py` 수정 — 별도 gap forward 제거, gap+tree를 single CUDA graph forward로 처리:
+1. Client가 보낸 combined input (gap+tree) 그대로 CUDA graph forward (size 43/53)
+2. Forward 후 logits에서 gap 부분 추출 → acceptance check
+3. Gap diverge → KV snapshot + gap-only response (기존과 동일)
+4. Gap accepted → **buffer shift** (gap tokens 제거) → 기존 `_reorder_kv_cache` 그대로 사용
+
+### Return Cycle Cost 비교
+
+| Transition | Old (separate fwd) | Extended (CUDA graph) |
+|---|---|---|
+| A→gap_verify | **66.0 ms** | **50.9 ms** (-23%) |
+| gap_verify→B | 125.5 ms | 117.9 ms (-6%) |
+| B→B | 102.3 ms | 118.3 ms* |
+
+*B→B 차이는 proactive excluded vs included 설정 차이.
+
+### Extended Mode Throughput (GSM8K, 20 samples)
+
+| Config | Proactive | Latency | E2E t/s | vs Baseline |
+|---|---|---|---|---|
+| **Baseline** | included | 0ms | **48.4** | — |
+| Old rollback min=3 | included | 0ms | 43.8 | -9.6% |
+| **Ext rollback min=3** | **included** | **0ms** | **45.8** | **-5.4%** |
+| Ext rollback min=3 | excluded | 0ms | 45.9 | -5.1% |
+
+**Extended mode: -9.6% → -5.4% 개선** (gap verify overhead 감소 효과).
+
+### Proactive Included vs Excluded 분석
+
+Excluded/included 차이가 거의 없는 이유:
+- `proactive type=excluded`이지만 proactive tree가 로컬에 복원됨 (`_reorder_by_sequence_proactive`, line 1244-1261)
+- Baseline에서도 excluded 시 proactive ON 53%, included 시 67% — 큰 차이 아님
+- Proactive included: 빠른 step (98ms) but 낮은 acceptance (4.8/step) → step 수 증가 → 상쇄
+- Return cycle 중 proactive disabled (line 320) → B steps의 36-46%에서 proactive 비활성
+
+### Full Sweep Results (Proactive Included, Extended Server, 20 samples)
+
+#### GSM8K 0ms
+
+| Config | E2E t/s | vs BL | Acc | Phase A% |
+|---|---|---|---|---|
+| No-offload | **48.4** | — | 18/20 | 0% |
+| Rollback min=3 | 43.8 | -9.6% | 18/20 | 35% |
+| Rollback min=10 | 43.9 | -9.2% | 18/20 | 41% |
+| Rollback min=20 | 40.6 | -16.0% | 17/20 | 64% |
+| Rollback min=30 | 41.6 | -13.9% | 18/20 | 62% |
+
+#### GSM8K +50ms
+
+| Config | E2E t/s | vs BL | Acc | Phase A% |
+|---|---|---|---|---|
+| No-offload | **50.3** | — | 18/20 | 0% |
+| Rollback min=3 | 45.7 | -9.2% | 18/20 | 34% |
+| Rollback min=10 | 43.3 | -13.9% | 18/20 | 52% |
+| Rollback min=20 | 41.9 | -16.6% | 18/20 | 59% |
+| Rollback min=30 | 39.8 | -20.9% | 18/20 | 74% |
+
+#### MATH-500 0ms
+
+| Config | E2E t/s | vs BL | Acc | Phase A% |
+|---|---|---|---|---|
+| No-offload | **53.5** | — | 14/20 | 0% |
+| Rollback min=3 | 45.9 | -14.2% | 14/20 | 33% |
+| Rollback min=10 | 45.7 | -14.5% | 14/20 | 51% |
+| Rollback min=20 | 42.3 | -20.8% | 14/20 | 67% |
+| Rollback min=30 | 38.9 | -27.2% | 14/20 | 77% |
+
+#### MATH-500 +50ms
+
+| Config | E2E t/s | vs BL | Acc | Phase A% |
+|---|---|---|---|---|
+| No-offload | **40.6** | — | 14/20 | 0% |
+| Rollback min=3 | 31.5 | -22.4% | 13/20 | 38% |
+| Rollback min=10 | 31.8 | -21.7% | 12/20 | 57% |
+| Rollback min=20 | 32.2 | -20.7% | 13/20 | 69% |
+| Rollback min=30 | 35.0 | -13.7% | 14/20 | 74% |
+
+#### SpecBench 0ms (32 queries)
+
+| Config | E2E t/s | vs BL | Phase A% |
+|---|---|---|---|
+| No-offload | **39.6** | — | 0% |
+| Rollback min=3 | 38.3 | -3.3% | 22% |
+
+#### SpecBench +50ms config (+100ms RTT), 32 queries — min sweep
+
+| Config | E2E t/s | vs BL | Phase A% |
+|---|---|---|---|
+| No-offload | **21.9** | — | 0% |
+| min=3 | 21.1 | -3.6% | 21% |
+| min=10 | 20.7 | -5.4% | 36% |
+| min=20 | pending | | |
+| min=30 | pending | | |
+
+#### SpecBench +100ms config (+200ms RTT), 32 queries — min sweep
+
+| Config | E2E t/s | vs BL | Phase A% |
+|---|---|---|---|
+| No-offload | **14.8** | — | 0% |
+| min=3 | 14.2 | -3.9% | 20% |
+| min=10 | 14.3 | -3.2% | 35% |
+| min=20 | 14.2 | -4.1% | 51% |
+| min=30 | 13.7 | -7.7% | 60% |
+
+#### SpecBench +100ms config (+200ms RTT), 32 queries — sm sweep
+
+| sm | E2E t/s | vs BL | Phase A% | Returns |
+|---|---|---|---|---|
+| 0.85 | 11.9 | -19.6% | 46% | 353 |
+| 0.90 | 13.8 | -6.9% | 32% | 141 |
+| 0.93 | 14.2 | -3.9% | 20% | 83 |
+| 0.95 | 14.3 | -3.7% | 19% | 68 |
+| 0.99 | 14.2 | -4.1% | 18% | 78 |
+
+**Note**: `additional_latency_ms`는 양방향 (send+recv 각각 sleep). Config 50 = RTT +100ms, Config 100 = RTT +200ms.
+
+**Rollback은 모든 latency에서 baseline 못 이김.** 근본 원인:
+1. Gap token acceptance 14% (SpecBench) — 86% 버려짐
+2. Gap verify가 server call → RTT 추가
+3. Phase A의 step 비율은 높지만 wall time 비율은 극히 작음 (AR vs tree verify)
+4. "쉬운 task"는 이미 baseline 빠름, "어려운 task"는 gap 대부분 reject
+
+### Confirmed Baselines (SpecBench 32 queries, proactive included adaptive)
+
+| Latency (config → RTT) | Baseline t/s |
+|---|---|
+| 0ms → 0ms | 36.5-36.6 |
+| 25ms → +50ms | 29.3 |
+| 50ms → +100ms | 21.9 |
+| 100ms → +200ms | 14.8 |
+
+**Note**: `additional_latency_ms`는 양방향 (send+recv). Config 50 = RTT +100ms.
+
+### Rollback Results (extended mode, corrected latency)
+
+| Dataset | Latency | Baseline | Rollback min=3 | Diff |
+|---|---|---|---|---|
+| SpecBench | +100ms RTT | 21.9 | 21.1 | -3.6% |
+| SpecBench | +200ms RTT | 14.8 | 14.2 | -3.9% |
+
+**Rollback은 모든 latency에서 baseline 못 이김.** Gap token acceptance 14% (SpecBench) — 86% 버려짐.
+
+### Dynamic Budget 실험 (2026-04-17)
+
+Cumul softmax >= 0.93일 때 tree depth +2, budget +10 확대. CUDA graph 43으로 server verify (graph 33과 동일 비용).
+
+#### +100ms RTT, SpecBench sm threshold sweep
+
+| sm | t/s | vs BL | Phase A% | Returns |
+|---|---|---|---|---|
+| BL | **14.8** | — | 0% | 0 |
+| 0.85 | 11.9 | -19.6% | 46% | 353 |
+| 0.90 | 13.8 | -6.9% | 32% | 141 |
+| 0.93 | 14.2 | -3.9% | 20% | 83 |
+| 0.95 | 14.3 | -3.7% | 19% | 68 |
+| 0.99 | 14.2 | -4.1% | 18% | 78 |
+
+#### Dynamic Budget beam_len+2, budget+10 (이전, 버그 있었음)
+
+초기 구현에서 `_validate_tree`가 `max_n_beams+1=33`으로 다시 trim → **server에 65 tokens 도달 안 함, graph 66 미사용.** 아래 결과는 실제로 동작하지 않았던 결과:
+
+| Dataset | Baseline | DynBudget | Activation | Accept |
+|---|---|---|---|---|
+| GSM8K | 34.8 | 34.8 | 2% | 7.1 |
+| MATH-500 | 40.4 | 40.3 | 6% | 8.7 |
+| SpecBench | 22.0 | 22.1 | 1.4% | 4.8 |
+
+#### Dynamic Budget beam_len×2, budget×2 — 수정 후 (graph 66 사용 확인)
+
+`_validate_tree` 버그 수정: dynamic budget 활성 시 `max_n_beams*2+1`까지 허용.
+Server: engine graph set {5,9,17,33,43,53,**66**} + buffer headroom 86.
+
+**+50ms config (+100ms RTT):**
+
+| Dataset | Baseline | Budget×2 | Diff | Activation | Accept BL→B64 |
+|---|---|---|---|---|---|
+| GSM8K | 34.8 | 34.5 | -1.0% | 16% (123/770) | 7.1→7.3 |
+| SpecBench | 22.0 | 21.8 | -0.7% | 2% (23/1360) | 4.8→4.8 |
+
+**Graph 66 사용 확인** (GSM8K: 120회, SpecBench: 1회). Accept 증가 (7.1→7.3) 확인되나 draft fwd 추가 비용이 상쇄.
+
+**근본 원인: proactive가 이미 RTT 동안 deeper tree를 빌드.**
+- Baseline에서도 sm>=0.93 steps: draft=94.7ms, accept=8.8 (proactive가 이미 deep tree)
+- Dynamic budget beam_len=8: draft=94.3ms, accept=9.0 — 거의 동일
+- Proactive의 adaptive time_budget = RTT → 이미 RTT에 맞게 tree 최대화
+- Dynamic budget의 depth 확장이 proactive와 겹침 → 추가 이득 없음
+
+**GSM8K cumul_sm 분포** (770 grow_tree calls):
+- sm >= 0.93: 16%
+- sm >= 0.90: 63%
+- sm >= 0.85: 91%
+- Mean: 0.857, Median: 0.910
+
+### 핵심 결론
+
+1. **Rollback은 모든 조건에서 baseline 못 이김** — gap verify가 server RTT 먹음, gap tokens 86% reject
+2. **Dynamic budget도 효과 없음** — accept 이미 포화 (high agreement) 또는 activation 안 됨
+3. **Extended mode는 gap verify overhead 줄임** (-9.6% → -5.4%) but break-even 못함
+4. **Proactive + adaptive tree가 이미 latency를 잘 활용** — RTT 클수록 deeper tree로 자동 보상
+5. **Cumul softmax는 query selection signal** (어떤 query를 offload할지)이지 throughput lever가 아님
+
 ### 남은 과제
 
-1. **Proactive included 테스트**: proactive가 spec decode throughput을 높이므로 gap이 더 커짐
-2. **E2E throughput 개선**: gap verify overhead 줄이기 (tree verify와 합치기)
-3. **High latency 환경**: +50ms RTT에서 Phase A 이점 커짐 → 역전 가능
-4. **max_edge=0 (unlimited) crash**: server에서 큰 gap 시 tensor size mismatch (chunked fix는 됐지만 다른 crash 남음)
-5. **Accuracy gap 해결**: proactive non-determinism 근본 해결
+1. **WISP-style rejection predictor**: confidence 낮을 때 draft 일찍 중단 → 낭비 줄임 (throughput +20-30%)
+2. **Proactive excluded 버그 수정**: `_reorder_by_sequence_proactive`가 type 무관하게 호출
+3. **다른 model pair**: agreement 낮은 pair (e.g., 0.6B/14B)에서 tree expansion 효과 있을 수 있음
+4. **Server-side gap warming**: Phase A 중 비동기로 server KV warming → return 시 gap=0
