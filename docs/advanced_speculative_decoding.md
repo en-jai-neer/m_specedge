@@ -405,9 +405,21 @@ Top-3 alternative bonus tokens 추적, match 시 proactive enable.
 
 EAGLE head (3.5ms)면 draft 34%→3% → cycle 70ms → **+44% throughput** (0ms latency).
 
-### beam_len sweep (draft cost 시뮬레이션) — pending
+### beam_len sweep (draft cost 시뮬레이션)
 
-beam_len=4 (baseline), beam_len=2, beam_len=1로 draft cost 감소 효과 측정 중.
+GSM8K 20 samples, 0ms latency:
+
+| beam_len | t/s | accept | draft | target |
+|---|---|---|---|---|
+| 4 (baseline) | **50.4** | 4.9 | 45.3ms | 50.7ms |
+| 2 | 49.9 | 3.0 | 8.9ms | 50.5ms |
+| 1 | 49.5 | 2.8 | 4.7ms | 51.1ms |
+
+**Draft 45ms→5ms (10x↓)해도 throughput -1.8%** — server verify (50ms)가 bottleneck.
+Accept 4.9→2.8 떨어지지만 proactive가 보상 (draft 짧으면 proactive depth↑).
+`target_e2e ≈ 50ms` 일정 = cycle 하한이 server verify time.
+
+**결론: EAGLE head (3.5ms)를 넣어도 이득 제한적.** Server verify가 bottleneck인 한 draft cost 줄여도 throughput 안 오름. **Server-side 최적화 (sparse verify, early exit)가 더 급함.**
 
 ---
 
