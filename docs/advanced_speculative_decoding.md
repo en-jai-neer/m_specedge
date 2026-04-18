@@ -415,11 +415,33 @@ GSM8K 20 samples, 0ms latency:
 | 2 | 49.9 | 3.0 | 8.9ms | 50.5ms |
 | 1 | 49.5 | 2.8 | 4.7ms | 51.1ms |
 
-**Draft 45ms→5ms (10x↓)해도 throughput -1.8%** — server verify (50ms)가 bottleneck.
-Accept 4.9→2.8 떨어지지만 proactive가 보상 (draft 짧으면 proactive depth↑).
-`target_e2e ≈ 50ms` 일정 = cycle 하한이 server verify time.
+**핵심 발견: Cycle은 줄어들지만 accept도 줄어서 상쇄.**
 
-**결론: EAGLE head (3.5ms)를 넣어도 이득 제한적.** Server verify가 bottleneck인 한 draft cost 줄여도 throughput 안 오름. **Server-side 최적화 (sparse verify, early exit)가 더 급함.**
+| beam_len | Cycle | Accept | Steps | Total tokens | E2E |
+|---|---|---|---|---|---|
+| 4 | **96ms** | **4.9** | 1175 | 5702 | **113s** |
+| 2 | 60ms (-38%) | 3.0 (-39%) | 1912 (+63%) | 5701 | 114s |
+| 1 | 56ms (-42%) | 2.8 (-43%) | 2051 (+75%) | 5696 | 115s |
+
+Cycle 42%↓ 했지만 accept 43%↓ → step 수 75%↑ → **E2E 동일.**
+
+**이건 "server bottleneck"이 아님.** Draft cost 줄이면 cycle 줄어듦 (56ms). 문제는 **beam_len 줄이면 tree가 작아져서 accept도 같이 떨어지는 것.**
+
+**EAGLE head가 해결하는 것**: draft cost를 줄이면서 **acceptance를 유지**.
+- EAGLE head: target model의 feature로 draft → accept ≈ 4.9 유지
+- beam_len=1: 1.7B로 shallow tree → accept 2.8로 추락
+
+**EAGLE head 시뮬레이션** (draft=5ms + accept=4.9 가정):
+```
+Cycle = 5ms + 51ms = 56ms
+Steps = 1175 (accept 유지)
+E2E = 56ms × 1175 = 65.8s
+Throughput = 5702 / 65.8 = 86.7 t/s (+72% vs baseline 50.4)
+```
+
+**결론: EAGLE-style lightweight head가 SpecEdge의 가장 유망한 개선 방향.**
+Draft cost만 줄이면 accept 떨어져서 무의미 (beam_len sweep 증명).
+Draft cost 줄이면서 accept 유지하면 +72% 가능 (EAGLE head의 핵심 가치).
 
 ---
 
