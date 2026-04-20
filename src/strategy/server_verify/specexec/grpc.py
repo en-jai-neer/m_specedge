@@ -1326,48 +1326,15 @@ class InferenceController:
 
         spec_selection = util.sampler_from_logits(logits, temperature=self._temperature)
 
-        # Compute acceptance: find longest accepted chain in speculative tree
-        # Same logic as _reorder_kv_cache but for single batch
-        n_budget = min(spec_parent.size(0), n_spec_beams - 1)
-        offset_b = spec_css[0]
-        parent_rel = (spec_parent[:n_budget] - offset_b).clamp(0, n_spec_beams - 1)
-        target_choices = spec_selection[0].flatten()[parent_rel]
-        logit_mask = target_choices == spec_input_ids[1:n_budget+1]
-
-        # Build tree mask from attention mask
-        b_offset = spec_css[1] if n_spec_beams > 1 else spec_css[0]
-        tree_mask = spec_attn[0, 1:n_budget+1, b_offset:b_offset+n_budget]
-
-        position = spec_pos[1:n_budget+1] - offset_b
-        accepted_mask = logit_mask[None, :] & tree_mask.to(torch.bool)
-        accepted_counts = accepted_mask.sum(dim=-1)
-        valid = accepted_counts == position.squeeze(0) if position.dim() > 1 else accepted_counts == position
-        last_accepted_val, last_accepted_idx = (position.flatten() * valid).max(dim=-1)
-        n_accepted = last_accepted_val.item() if last_accepted_val.item() > 0 else 0
-
-        # Find accepted path and reorder KV
-        if n_accepted > 0:
-            last_acc = last_accepted_idx.item() + 1 if last_accepted_val.item() > 0 else 0
-            src_mask = spec_attn[0, last_acc, :]
-            b_src_indices = torch.where(src_mask)[0]
-            b_dest_indices = torch.arange(b_src_indices.size(-1), dtype=torch.long, device=self._device)
-            self._engine.gather(batch_idx, b_src_indices, b_dest_indices)
-
-            # Save reordered KV to per-client storage
-            self.k_cache[:, client_idx, ...].copy_(
-                self._engine._past_key_values.k_cache[:, batch_idx, ...]
-            )
-            self.v_cache[:, client_idx, ...].copy_(
-                self._engine._past_key_values.v_cache[:, batch_idx, ...]
-            )
+        # Don't reorder KV here — let the normal verify flow handle KV state.
+        # The speculative forward writes KV entries for the proactive tree positions,
+        # but we leave KV in tree_N-reordered state so next normal verify is consistent.
 
         self._logger.info(
-            "SPECULATIVE FWD: n_beams=%d, n_accepted=%d, spec_selection=%s",
-            n_spec_beams, n_accepted, spec_selection[0, :5].tolist(),
+            "SPECULATIVE FWD: n_beams=%d, spec_selection=%s",
+            n_spec_beams, spec_selection[0, :5].tolist(),
         )
 
-        # Return: (verified, selection_bytes, n_accepted)
-        # Return selection bytes only (no n_accepted appended — caused decode error)
         return True, util.encode(spec_selection[0, :n_spec_beams])
 
 
