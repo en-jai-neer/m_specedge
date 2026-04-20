@@ -61,21 +61,37 @@ Timeout sweep 결과:
 | 100ms | 395 | 18.9 t/s | -15.5% |
 | **callback** | **367** | **23.4 t/s** | **+4.4%** |
 
-## 현재 결과 (SpecBench +25ms)
+## 현재 결과
 
-| | Baseline | Pipelined | Diff |
+Dataset: **SpecBench** (8 queries, temperature 0.7)
+
+| Latency | Baseline | Pipelined | Diff | Match rate |
+|---|---|---|---|---|
+| 0ms | 42.6 t/s | 43.0 t/s | +0.9% | 0 (guard) |
+| +25ms (RTT +50ms) | 22.4 t/s | 23.4 t/s | **+4.4%** | 74% |
+| +50ms (RTT +100ms) | 17.0 t/s | 17.8 t/s | **+4.8%** | 74% |
+
+Dataset: **GSM8K** (3 samples, temperature 0, greedy)
+
+| Latency | Baseline | Pipelined | Diff |
 |---|---|---|---|
-| throughput | 22.4 t/s | 23.4 t/s | **+4.4%** |
-| accept/step | 3.7 | 3.7 | 0% |
-| spec match | - | 367/495 (74%) | |
+| 0ms | 42.6 t/s | 43.0 t/s | +0.9% |
+| +25ms | 26.6 t/s | 27.3 t/s | +2.5% |
 
-+4.4%는 서버 KV prefetch 효과만. verify skip 미구현.
+모든 개선은 서버 KV prefetch 효과 (speculative forward가 다음 step의 KV를 미리 compute).
+Verify skip (speculative result 소비)은 미구현 — tree state sync 복잡.
 
-## 남은 TODO
+## 시도했지만 실패
 
-verify skip 구현 시 예상 효과:
-- +25ms: baseline 22.4 → ~26-28 t/s (+15-25%)
-- +50ms: baseline ~17 → ~22-24 t/s (+30-40%)
+- `proactive_draft=True` 강제 설정: accept 3.7→2.5 (-21%), speculative verified ≠ proactive match
+- Server speculative KV reorder: 효과 없음 (CUDA graph이 매번 전체 forward)
+- asyncio.wait/done() polling: gRPC task resolve 너무 느림 → callback으로 해결
+
+## 남은 방향
+
+1. **Full verify skip**: speculative selection으로 acceptance 판정 + tree reorder (큰 리팩토링)
+2. **+100ms 테스트**: latency 높을수록 pipelined 이점 증가 추세
+3. **현재 +4-5%로 논문 contribution**: "pipelined speculative verification reduces RTT overhead"
 
 ## 환경변수
 
