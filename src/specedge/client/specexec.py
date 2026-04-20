@@ -334,6 +334,36 @@ class SpecExecClient:
             if self._gap_token_ids:
                 self._gap_token_ids = []
 
+        # Pipelined: resolve pending speculative BEFORE draft
+        # (draft blocks event loop, so must check before)
+        _skip_verify = False
+        if self._pending_speculative is not None and not prefill and not returning_from_edge:
+            try:
+                done_set, _ = await asyncio.wait(
+                    [self._pending_speculative], timeout=0.1
+                )
+            except Exception:
+                done_set = set()
+        else:
+            done_set = set()
+        if (
+            self._pending_speculative is not None
+            and not prefill
+            and not returning_from_edge
+            and self._pending_speculative in done_set
+        ):
+            try:
+                sr = self._pending_speculative.result()
+                sv = sr[6] if len(sr) > 6 else False
+                if sv:
+                    _skip_verify = True
+                    self._logger.info("PIPELINED: SKIP server verify!")
+                else:
+                    self._logger.info("PIPELINED: speculative MISS")
+            except Exception as e:
+                self._logger.warning("PIPELINED: pending error: %s", e)
+            self._pending_speculative = None
+
         # Grow tree (skip when returning — gap tokens are the "draft")
         if not returning_from_edge:
             with util.Timing(device=self._device, mode="sync") as draft_t:
@@ -353,7 +383,6 @@ class SpecExecClient:
                     self._ema_alpha * draft_total
                     + (1 - self._ema_alpha) * SpecExecClient._shared_ema_draft_time
                 )
-            # Edge-only cost ≈ draft e2e / num_fwd_passes (includes overhead)
             n_fwds = len(draft_stats["forward_t"])
             edge_fwd = draft_t_elapsed / max(n_fwds, 1)
             if SpecExecClient._shared_ema_edge_fwd_cost is None:
@@ -363,42 +392,6 @@ class SpecExecClient:
                     self._ema_alpha * edge_fwd
                     + (1 - self._ema_alpha) * SpecExecClient._shared_ema_edge_fwd_cost
                 )
-
-        # Pipelined: use asyncio.wait() to properly resolve speculative task
-        _skip_verify = False
-        if self._pending_speculative is not None and not prefill and not returning_from_edge:
-            try:
-                done_set, _ = await asyncio.wait(
-                    [self._pending_speculative], timeout=0.05
-                )
-            except Exception:
-                done_set = set()
-        else:
-            done_set = set()
-        if (
-            self._pending_speculative is not None
-            and not prefill
-            and not returning_from_edge
-            and self._pending_speculative in done_set
-        ):
-            try:
-                sr = self._pending_speculative.result()
-                sv = sr[6] if len(sr) > 6 else False
-                if sv:
-                    spec_sel_bytes = sr[7] if len(sr) > 7 else b""
-                    n_spec_accepted = 0
-                    if spec_sel_bytes and len(spec_sel_bytes) >= 4:
-                        import struct
-                        n_spec_accepted = struct.unpack("!i", spec_sel_bytes[-4:])[0]
-                    if n_spec_accepted > 0:
-                        _skip_verify = True
-                        self._logger.info(
-                            "PIPELINED: SKIP server verify! spec_accepted=%d",
-                            n_spec_accepted,
-                        )
-            except Exception:
-                pass
-            self._pending_speculative = None
 
         with util.Timing(device=self._device, mode="sync") as target_t:
             if _skip_verify:
@@ -1209,22 +1202,11 @@ class SpecExecClient:
             gap_total_returned = result[4] if len(result) > 4 else 0
             gap_corrected = result[5] if len(result) > 5 else None
 
-            # After tree_N await — directly await speculative result
-            # Server processes speculative right after tree_N, so response
-            # arrives within ~5ms of tree_N response at similar latency.
+            # Store speculative task — check it at the START of next _cycle
+            # via _pending_speculative (asyncio.wait in _cycle checks it properly).
             spec_verified = False
             if speculative_result is not None:
-                try:
-                    sr = await asyncio.wait_for(speculative_result, timeout=0.01)
-                    spec_verified = sr[6] if len(sr) > 6 else False
-                    self._logger.info(
-                        "PIPELINED: spec %s in validate_tree",
-                        "VERIFIED" if spec_verified else "MISS",
-                    )
-                except asyncio.TimeoutError:
-                    self._logger.debug("PIPELINED: spec timeout (200ms)")
-                except Exception as e:
-                    self._logger.warning("PIPELINED: spec error: %s", e)
+                self._pending_speculative = speculative_result
 
             # Update EMAs for adaptive proactive and/or dynamic offload
             if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:
