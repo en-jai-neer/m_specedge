@@ -1151,23 +1151,20 @@ class SpecExecClient:
             gap_total_returned = result[4] if len(result) > 4 else 0
             gap_corrected = result[5] if len(result) > 5 else None
 
-            # Check speculative result (non-blocking — don't wait, just check if done)
+            # Non-blocking check — if speculative result is already done, note it.
+            # Don't await: server processes speculative AFTER tree_N response,
+            # so result arrives during next step's draft.
             spec_verified = False
             if speculative_result is not None:
                 if speculative_result.done():
                     try:
-                        spec_result = speculative_result.result()
-                        spec_verified = spec_result[6] if len(spec_result) > 6 else False
-                        if spec_verified:
-                            self._logger.info("PIPELINED: speculative VERIFIED (immediate)")
-                        else:
-                            self._logger.info("PIPELINED: speculative MISS (immediate)")
-                    except Exception as e:
-                        self._logger.warning("PIPELINED: speculative error: %s", e)
+                        sr = speculative_result.result()
+                        spec_verified = sr[6] if len(sr) > 6 else False
+                        self._logger.info("PIPELINED: spec %s (immediate)", "VERIFIED" if spec_verified else "MISS")
+                    except Exception:
+                        pass
                 else:
-                    # Not done yet — will be available next step. Store for later.
                     self._pending_speculative = speculative_result
-                    self._logger.debug("PIPELINED: speculative still pending")
 
             # Update EMAs for adaptive proactive and/or dynamic offload
             if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:

@@ -1075,41 +1075,11 @@ class InferenceController:
                 _prof['sampler'] = (_time.perf_counter() - _t3) * 1000
             _t4 = _time.perf_counter()
 
-            # Reorder KV BEFORE sending response (needed for speculative check)
+            _t5 = _time.perf_counter()
+            # Reorder KV for tree_N acceptance
             self._reorder_kv_cache(selection=selection)
 
-            # Check for speculative request in queue (non-blocking)
-            spec_verified = False
-            spec_selection_encoded = b""
-            try:
-                spec_raw = self._recv_queue.get_nowait()
-                if spec_raw is not None:
-                    spec_req = specedge_pb2.ValidateRequest()
-                    spec_req.ParseFromString(spec_raw)
-                    if spec_req.speculative:
-                        spec_verified, spec_selection_encoded = self._process_speculative(
-                            spec_req, selection, actual_n_beams_per_batch
-                        )
-                        # Send speculative response with (client_idx, "spec") key
-                        spec_resp = (
-                            spec_selection_encoded,  # selection
-                            0,  # prefill
-                            0.0,  # server_e2e
-                            0, 0, b"",  # gap fields
-                            spec_verified,  # speculative_verified
-                            spec_selection_encoded,  # speculative_selection
-                        )
-                        self._resp_queue.put((spec_resp, (spec_req.client_idx, "spec")))
-                        self._logger.info(
-                            "PIPELINED: speculative %s, sent response",
-                            "MATCH" if spec_verified else "MISS",
-                        )
-                    else:
-                        # Not speculative — put back for next batch
-                        self._request_batches.append(spec_req)
-            except Exception:
-                pass  # queue empty — no speculative request
-
+            # Send normal response FIRST (don't delay for speculative)
             for batch_idx, client_idx in enumerate(self._client_indices):
                 if client_idx == -1:
                     continue
@@ -1129,6 +1099,29 @@ class InferenceController:
             _prof['total'] = (_time.perf_counter() - _t0) * 1000
             prof_str = " | ".join(f"{k}={v:.2f}ms" for k, v in _prof.items())
             self._logger.info("PROFILE: %s", prof_str)
+
+        # AFTER normal response sent: check for speculative request (non-blocking)
+        # This runs AFTER resp_queue.put for tree_N, so normal response is not delayed.
+        if not gap_only:
+            try:
+                spec_raw = self._recv_queue.get_nowait()
+                if spec_raw is not None:
+                    spec_req = specedge_pb2.ValidateRequest()
+                    spec_req.ParseFromString(spec_raw)
+                    if spec_req.speculative:
+                        spec_verified, spec_sel = self._process_speculative(
+                            spec_req, selection, actual_n_beams_per_batch
+                        )
+                        spec_resp = (
+                            spec_sel, 0, 0.0, 0, 0, b"",
+                            spec_verified, spec_sel,
+                        )
+                        self._resp_queue.put((spec_resp, (spec_req.client_idx, "spec")))
+                        self._logger.info("PIPELINED: spec %s", "MATCH" if spec_verified else "MISS")
+                    else:
+                        self._request_batches.append(spec_req)
+            except Exception:
+                pass
 
         return forward_elapsed, prefill_indices
 
