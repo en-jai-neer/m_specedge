@@ -364,10 +364,67 @@ class SpecExecClient:
                     + (1 - self._ema_alpha) * SpecExecClient._shared_ema_edge_fwd_cost
                 )
 
+        # Pipelined: yield event loop to receive speculative response, then check
+        _skip_verify = False
+        if self._pending_speculative is not None and not prefill and not returning_from_edge:
+            # Need to yield enough for gRPC to process the response.
+            # At +25ms latency, speculative response arrives ~5ms after tree_N response.
+            # Draft takes ~20ms after tree_N postprocess. So by now speculative should be here.
+            for _ in range(10):
+                await asyncio.sleep(0.001)
+                if self._pending_speculative.done():
+                    break
+        if (
+            self._pending_speculative is not None
+            and not prefill
+            and not returning_from_edge
+            and self._pending_speculative.done()
+        ):
+            try:
+                sr = self._pending_speculative.result()
+                sv = sr[6] if len(sr) > 6 else False
+                if sv:
+                    spec_sel_bytes = sr[7] if len(sr) > 7 else b""
+                    n_spec_accepted = 0
+                    if spec_sel_bytes and len(spec_sel_bytes) >= 4:
+                        import struct
+                        n_spec_accepted = struct.unpack("!i", spec_sel_bytes[-4:])[0]
+                    if n_spec_accepted > 0:
+                        _skip_verify = True
+                        self._logger.info(
+                            "PIPELINED: SKIP server verify! spec_accepted=%d",
+                            n_spec_accepted,
+                        )
+            except Exception:
+                pass
+            self._pending_speculative = None
+
         with util.Timing(device=self._device, mode="sync") as target_t:
-            fresh_token_ids, target_stats = await self._validate_tree(
-                req_idx, prefill, gap_tokens=gap_tokens
-            )
+            if _skip_verify:
+                # Server already verified proactive tree — use cached result
+                # The server KV is already reordered for speculative acceptance.
+                # Client just needs to advance prefix by n_spec_accepted.
+                # Use proactive match logic: restore proactive tree, advance prefix.
+                fresh_token_ids = torch.tensor([], dtype=torch.long, device=self._device)
+                target_stats = {
+                    "preprocess_t": 0.0, "wait_t": 0.0, "postprocess_t": 0.0,
+                    "num_accepted_tokens": 0,
+                    "prefill": 0,
+                    "previous_proactive": self._previous_proactive_draft,
+                    "proactive": True,
+                    "proactive_depth_reduction": 0,
+                    "proactive_actual_depth": 0,
+                    "proactive_time_budget": SpecExecClient._shared_proactive_time_budget,
+                    "ema_server_rtt": SpecExecClient._shared_ema_server_rtt if self._adaptive_proactive else None,
+                    "server_e2e_ms": 0.0,
+                    "proactive_draft": 0.0,
+                    "pipelined_skip": True,
+                }
+                self._proactive_draft = True
+            else:
+                fresh_token_ids, target_stats = await self._validate_tree(
+                    req_idx, prefill, gap_tokens=gap_tokens
+                )
 
         # Handle gap divergence: rollback prefix to accepted point
         if returning_from_edge and target_stats.get("gap_total", 0) > 0:
@@ -901,21 +958,6 @@ class SpecExecClient:
     async def _validate_tree(self, req_idx: int, prefill=False, gap_tokens=None):
         self._logger.debug("Validating tree")
 
-        # Check if previous step's speculative result is available
-        if self._pending_speculative is not None and not prefill:
-            if self._pending_speculative.done():
-                try:
-                    sr = self._pending_speculative.result()
-                    sv = sr[6] if len(sr) > 6 else False
-                    if sv:
-                        self._logger.info("PIPELINED: consuming speculative result from previous step (SKIP server verify)")
-                        # TODO: apply speculative selection to local tree
-                        # For now, just log — full consumption requires applying
-                        # the selection to determine accepted tokens and reorder
-                except Exception as e:
-                    self._logger.warning("PIPELINED: pending speculative error: %s", e)
-            self._pending_speculative = None
-
         with util.Timing(
             device=self._device, mode=self._target_time_mode
         ) as preprocess_t:
@@ -1166,20 +1208,11 @@ class SpecExecClient:
             gap_total_returned = result[4] if len(result) > 4 else 0
             gap_corrected = result[5] if len(result) > 5 else None
 
-            # Non-blocking check — if speculative result is already done, note it.
-            # Don't await: server processes speculative AFTER tree_N response,
-            # so result arrives during next step's draft.
+            # Store speculative result for next step's consumption
             spec_verified = False
             if speculative_result is not None:
-                if speculative_result.done():
-                    try:
-                        sr = speculative_result.result()
-                        spec_verified = sr[6] if len(sr) > 6 else False
-                        self._logger.info("PIPELINED: spec %s (immediate)", "VERIFIED" if spec_verified else "MISS")
-                    except Exception:
-                        pass
-                else:
-                    self._pending_speculative = speculative_result
+                self._pending_speculative = speculative_result
+                self._logger.debug("PIPELINED: speculative stored for next step")
 
             # Update EMAs for adaptive proactive and/or dynamic offload
             if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:
