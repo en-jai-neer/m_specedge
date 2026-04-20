@@ -163,17 +163,91 @@ speculative result 소비 (verify skip)를 하려면:
 - RTT가 높을수록 speculative KV prefetch 효과 증가
 - +100ms에서 더 큰 개선 예상
 
-## 시도했지만 실패
+## Speculative Consumption 구현 완료 (2026-04-20)
 
-- `proactive_draft=True` 강제 설정: accept 3.7→2.5 (-21%), speculative verified ≠ proactive match
-- Server speculative KV reorder: 효과 없음 (CUDA graph이 매번 전체 forward)
-- asyncio.wait/done() polling: gRPC task resolve 너무 느림 → callback으로 해결
+### 동작 확인된 Flow (SpecBench temp=0, +50ms)
 
-## 남은 방향
+**Step N:**
+```
+Client: draft tree [A,B,C,D,...] (32 beams) → send to server
+        proactive builds tree [E,F,G,H,...] (32 beams, predicting bonus token)
+        proactive done → send speculative request [E,F,G,H,...] to server
+        await tree_N result...
+        
+Server: recv [A,B,C,D] → forward → selection = [what 14B predicts for each beam]
+        reorder KV → send response (tree_N result)
+        recv [E,F,G,H] (speculative) → forward → spec_selection = [14B for each proactive beam]
+        send speculative response
+```
 
-1. **Option A (speculative consumption)**: tree_N result 수신 후 speculative selection으로 추가 acceptance
-2. **+100ms 테스트**: latency 높을수록 효과 증가 추세 확인
-3. **현재 +4-5%로 논문 contribution**: "pipelined speculative verification with KV prefetch"
+**Step N postprocess (client receives tree_N result):**
+```
+1. tree_N acceptance: A,B,C accepted (3 tokens), bonus token = X
+2. proactive match check: does X == proactive root E? 
+   - Yes (30% of steps) → proactive match!
+3. Speculative callback fired? 
+   - Yes (80% of steps, arrives in same step via 1ms yield)
+4. If BOTH proactive match + speculative verified:
+   → Try to consume spec_selection:
+     spec_sel[0] = what server predicts after proactive root E
+     Check: is spec_sel[0] in proactive tree as child of E?
+```
+
+### Consumption 예시 (실제 로그)
+
+**성공 case:**
+```
+proactive tree: E(root) → [F, G, H, I, J] (children)
+spec_sel[0] = 525 (server says next after E is token 525)
+proactive child G = token 525 → MATCH!
+→ consumed 1 speculative token (G)
+→ fresh_tokens = [A, B, C, X, G] instead of [A, B, C, X]
+```
+
+로그: `PIPELINED: consumed 1 speculative tokens! chain=[1]`
+
+**실패 case (96% of proactive+spec hits):**
+```
+proactive tree: E(root) → [F=334, G=97219, H=13, I=11, J=95518] (children)
+spec_sel[0] = 2303 (server says next after E is token 2303)
+2303 ∉ {334, 97219, 13, 11, 95518} → NO MATCH
+→ 0 consumed
+```
+
+로그: `PIPELINED: spec verified, 0 chain. sel[0]=2303 pro_tokens=[334, 97219, 13, 11, 95518]`
+
+### 근본 원인: Branch Width 한계
+
+proactive tree는 각 depth에서 **top-5** children만 유지 (max_branch_width=16이지만 budget=32로 trim됨). 서버(14B)가 predict한 #1 token이 draft model(1.7B)의 top-5에 포함될 확률 = **~4%**.
+
+이건 1.7B와 14B의 agreement rate 문제:
+- 1.7B top-1 == 14B top-1: ~70% (greedy match → 이게 proactive match rate)
+- 1.7B top-5 ∋ 14B top-1: ~85% (tree acceptance → 이게 normal verify accept)
+- 14B top-1 ∈ proactive tree children: **~4%** (proactive tree가 매우 좁음)
+
+### 결과 요약
+
+| Metric | Value |
+|---|---|
+| Dataset | SpecBench (temp=0, 8 queries, +50ms latency) |
+| Baseline | 17.6 t/s (485 steps, accept 3.7) |
+| Pipelined | 17.6 t/s (494 steps, accept 3.7) |
+| Server spec match | 80% same-step |
+| Proactive + spec | 30% (155/494) |
+| **Chain consumption** | **4% (6/155)** |
+| Consumed tokens total | 8 |
+
+### 왜 throughput 개선이 없는가
+
+6/494 steps에서 1-2 tokens 추가 = **8 tokens / 494 steps = 0.016 token/step 추가**.
+기존 accept 3.7에서 3.716 → **+0.4% throughput** → noise 수준.
+
+### 개선 방향
+
+1. **Wider proactive tree (branch=32)**: match rate 4% → ~15-20% 예상. 하지만 budget 초과로 tree 깊이 감소 → net effect 불명
+2. **서버 prediction hint**: 서버가 tree_N response에 "다음에 이 토큰이 올 거다" hint 포함 → proactive가 이 hint를 root으로 사용 (이미 bonus token으로 하고 있음)
+3. **Full async draft**: draft를 서버 결과 없이 **여러 depth** 미리 진행. 서버 결과가 오면 rollback/confirm. speculative consumption보다 근본적 접근.
+4. **포기하고 다른 연구**: pipelined verification의 이론적 이점은 명확하지만, 1.7B↔14B agreement 70%에서 proactive tree의 좁은 branch가 병목. EAGLE head(같은 모델 기반)면 agreement ~95%라 match rate 훨씬 높을 것.
 
 ## 환경변수
 
