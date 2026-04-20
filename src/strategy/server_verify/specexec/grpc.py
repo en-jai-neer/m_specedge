@@ -1,4 +1,5 @@
 import asyncio
+from collections import defaultdict, deque
 import multiprocessing as mp
 import os
 import queue
@@ -35,7 +36,7 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         self._recv_queue = mp.Queue()
         self._resp_queue = mp.Queue()
 
-        self._resp_futures = {}
+        self._resp_futures = defaultdict(deque)  # per-key FIFO queue of futures
         self._resp_lock = threading.Lock()
 
         self._resp_queue_task = self._loop.create_task(self._init_resp_queue_loop())
@@ -125,7 +126,7 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
                     # Submit to inference queue
                     fut = asyncio.Future()
                     with self._resp_lock:
-                        self._resp_futures[client_idx] = fut
+                        self._resp_futures[client_idx].append(fut)
 
                     if self._additional_latency_ms > 0:
                         await asyncio.sleep(self._additional_latency_ms / 1000)
@@ -207,10 +208,10 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
 
                 with self._resp_lock:
                     # client_idx can be int (normal) or tuple (client_idx, "spec") for speculative
-                    if client_idx in self._resp_futures:
-                        self._resp_futures[client_idx].set_result(raw_data)
+                    if client_idx in self._resp_futures and self._resp_futures[client_idx]:
+                        self._resp_futures[client_idx].popleft().set_result(raw_data)
                     else:
-                        self._logger.error("Client index %s not found in futures", client_idx)
+                        self._logger.error("Client index %s not found in futures (queue empty)", client_idx)
             except Exception as e:
                 self._logger.error("Error processing response: %s", e)
                 if self._shutdown_event and self._shutdown_event.is_set():
@@ -235,10 +236,37 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         # Use different future key for speculative requests to avoid conflict
         future_key = (request.client_idx, "spec") if request.speculative else request.client_idx
         self._logger.info("Received request: %s (spec=%s)", request.client_idx, request.speculative)
+
+        # Pipeline gate: if speculative_token_id is set (non-empty) and speculative=False,
+        # this is a pipeline-dependent request. Check if previous bonus matches.
+        # If not → skip processing entirely (return empty result, preserve server KV).
+        _pipeline_token = request.speculative_token_id if not request.speculative else b""
+        if _pipeline_token:
+            import numpy as np
+            _expected_bonus = int(np.frombuffer(_pipeline_token, dtype=np.int64)[0])
+            _last = getattr(self, '_last_bonus_token', {}).get(request.client_idx, None)
+            if _last is not None and _expected_bonus != _last:
+                self._logger.info(
+                    "PIPELINE GATE: SKIP (expected=%d, last_bonus=%d)",
+                    _expected_bonus, _last,
+                )
+                # Return empty result without processing (no KV writes)
+                if self._additional_latency_ms > 0:
+                    await asyncio.sleep(self._additional_latency_ms / 1000 * 2)
+                return specedge_pb2.ValidateResponse(
+                    selection=b"", prefill=0, server_e2e_ms=0.0,
+                    speculative_verified=False, speculative_selection=b"",
+                )
+            else:
+                self._logger.info(
+                    "PIPELINE GATE: PASS (expected=%d, last_bonus=%s)",
+                    _expected_bonus, _last,
+                )
+
         fut = asyncio.Future()
 
         with self._resp_lock:
-            self._resp_futures[future_key] = fut
+            self._resp_futures[future_key].append(fut)
 
         if self._additional_latency_ms > 0:
             await asyncio.sleep(self._additional_latency_ms / 1000)  # send delay
@@ -266,6 +294,13 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         spec_verified = resp_data[6] if len(resp_data) > 6 else False
         spec_selection = resp_data[7] if len(resp_data) > 7 else b""
 
+        # Save bonus token for pipeline gate (from inference's acceptance computation)
+        _pipeline_bonus = resp_data[8] if len(resp_data) > 8 else None
+        if _pipeline_bonus is not None and not request.speculative:
+            if not hasattr(self, '_last_bonus_token'):
+                self._last_bonus_token = {}
+            self._last_bonus_token[request.client_idx] = _pipeline_bonus
+
         if _do_prof:
             _grpc_total = (_time.perf_counter() - _grpc_t0) * 1000
             self._logger.info(
@@ -273,10 +308,16 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
                 request.client_idx, _ser_ms, req_size_kb, _grpc_total, spec_verified,
             )
 
+        # Include server's pipeline bonus in response for client to use
+        import numpy as np
+        _bonus_bytes = b""
+        if not request.speculative and hasattr(self, '_last_bonus_token') and request.client_idx in self._last_bonus_token:
+            _bonus_bytes = np.array([self._last_bonus_token[request.client_idx]], dtype=np.int64).tobytes()
+
         return specedge_pb2.ValidateResponse(
             selection=selection, prefill=prefill_cnt, server_e2e_ms=server_forward_ms,
             gap_accepted=gap_accepted, gap_total=gap_total, gap_corrected_id=gap_corrected,
-            speculative_verified=spec_verified, speculative_selection=spec_selection,
+            speculative_verified=spec_verified, speculative_selection=_bonus_bytes if not spec_selection else spec_selection,
         )
 
     def _init_inference_loop(self):
@@ -1077,7 +1118,7 @@ class InferenceController:
 
             _t5 = _time.perf_counter()
             # Reorder KV for tree_N acceptance
-            self._reorder_kv_cache(selection=selection)
+            bonus_per_batch = self._reorder_kv_cache(selection=selection)
 
             # Send normal response FIRST (don't delay for speculative)
             for batch_idx, client_idx in enumerate(self._client_indices):
@@ -1088,6 +1129,8 @@ class InferenceController:
                     util.encode(selection[batch_idx, :n]),
                     len(prefill_indices),
                     forward_elapsed,
+                    0, 0, b"", False, b"",  # gap + spec placeholders
+                    int(bonus_per_batch[batch_idx]),  # pipeline bonus token
                 )
                 self._resp_queue.put((resp_data, client_idx.item()))
 
@@ -1185,6 +1228,12 @@ class InferenceController:
             last_accepted_val == 0, 0, last_accepted_indices + 1
         )
 
+        # Compute bonus per batch: server's prediction at last accepted position
+        self._pipeline_bonus = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
+        for b in range(self._batch_size):
+            la = last_accepted[b].item()
+            self._pipeline_bonus[b] = selection[b, la].item()
+
         if _do_prof:
             torch.cuda.synchronize(self._device)
             _rt1 = _time.perf_counter()
@@ -1225,6 +1274,7 @@ class InferenceController:
                 _reorder_compute, _gather_total, _kv_save_total,
             )
 
+        return self._pipeline_bonus
 
     @torch.inference_mode()
     def _process_speculative(

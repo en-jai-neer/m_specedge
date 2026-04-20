@@ -156,7 +156,8 @@ def main(config_file: str):
             # Forward optional env vars if set in parent process
             for passthrough in [
                 "SPECEDGE_PROFILE", "SPECEDGE_USE_TCP", "SPECEDGE_SKIP_MASK",
-                "SPECEDGE_BITMASK", "SPECEDGE_PIPELINED",
+                "SPECEDGE_BITMASK", "SPECEDGE_PIPELINED", "SPECEDGE_PIPELINE_DEPTH",
+                "SPECEDGE_NO_SPEC",
             ]:
                 val = os.environ.get(passthrough)
                 if val:

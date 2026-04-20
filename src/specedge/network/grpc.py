@@ -103,8 +103,11 @@ class GrpcClientController:
             )
 
         # For gap-only requests, selection is dummy (size 1) — skip decode
+        # For pipeline-gated requests, selection is empty — return empty tensor
         if resp.gap_total > 0:
             selection = torch.zeros(input_ids.size(-1), dtype=torch.long, device=self._device)
+        elif not resp.selection:
+            selection = torch.tensor([], dtype=torch.long, device=self._device)
         else:
             selection = decode(resp.selection, device=self._device, dtype=torch.long, shape=input_ids.size(-1))
 

@@ -162,6 +162,40 @@ class SpecExecClient:
         warmup_tokens = await self._cycle(req_idx, step_idx, prefill=True)
         self._prefix_tokens = torch.cat([self._prefix_tokens, warmup_tokens], dim=-1)
 
+        # Continuous async mode: fully pipelined draft+verify
+        _use_continuous_async = (
+            os.environ.get("SPECEDGE_PIPELINED", "0") == "1"
+            and getattr(config, 'additional_latency_ms', 0) > 0
+        )
+        if _use_continuous_async:
+            self._logger.info("ASYNC: using continuous async draft loop")
+            # Reset proactive state — async loop doesn't use proactive
+            if self._proactive_client is not None:
+                self._proactive_draft = False
+                self._previous_proactive_draft = False
+            await self._generate_continuous_async(req_idx)
+            # Finalize output
+            self._logger.info("Finished generating sequence req_idx=%d", req_idx)
+            generated_tokens = self._prefix_tokens[0, self._num_original_tokens:]
+            generated_text = self._tokenizer.decode(
+                generated_tokens, skip_special_tokens=True
+            )
+            self._logger.info("Generated sequence: \n%s", generated_text)
+            req_summary = {
+                "type": "request_summary",
+                "client_idx": self._client_idx,
+                "req_idx": req_idx,
+                "total_steps": -1,
+                "generated_text": generated_text,
+                "switched_to_edge": False,
+                "offload_mode": "async",
+            }
+            accuracy = util.score_benchmark_answer(req_idx, generated_text)
+            if accuracy is not None:
+                req_summary["accuracy"] = accuracy
+            self._result_logger.log(req_summary)
+            return
+
         step_idx = 1
         eos_flag = False
 
@@ -1680,3 +1714,505 @@ class SpecExecClient:
         kv.v_cache[:, 0, :, all_dst, :] = v_snap
         kv.k_cache[:, 0, :, max_dst:, :].zero_()
         kv.v_cache[:, 0, :, max_dst:, :].zero_()
+
+    # ================================================================
+    # Continuous Async Draft (SPECEDGE_PIPELINED=1)
+    # ================================================================
+
+    def _build_verify_request(self, req_idx: int, pipeline_token_id=None):
+        """Preprocess tree and send verify request to server (non-blocking).
+
+        Args:
+            pipeline_token_id: If set, signals to server this is a pipeline-dependent
+                request. Server will skip processing if its last bonus != this token.
+
+        Returns (asyncio.Task, metadata_dict). Metadata contains cloned
+        tensors needed to interpret the server result after tree is modified.
+        """
+        target_token_map_bool = (
+            self._tree.status[: self._tree.end] >= self._tree.PROCESSED
+        )
+        target_token_map_bool[: self._tree.prefix_len] = False
+        target_token_indices = torch.where(target_token_map_bool)[0]
+        target_parent_indices = self._tree.parents[: self._tree.end][
+            target_token_map_bool
+        ]
+
+        input_token_map_bool = target_token_map_bool.clone()
+        if target_parent_indices.numel() > 0:
+            input_token_map_bool[target_parent_indices] = True
+
+        # Build input tensors
+        input_ids = self._tree.tokens[: self._tree.end][
+            input_token_map_bool
+        ].unsqueeze(0)
+        position_ids = self._tree.positions[: self._tree.end][
+            input_token_map_bool
+        ].unsqueeze(0)
+        cache_seq_indices = torch.where(input_token_map_bool)[0]
+        attention_mask = self._tree.amask[..., cache_seq_indices, :]
+
+        self._logger.info(
+            "ASYNC: build_verify n_target=%d n_input=%d prefix=%d end=%d",
+            target_token_indices.numel(), input_ids.size(-1),
+            self._tree.prefix_len, self._tree.end,
+        )
+
+        # Clone metadata for later postprocess (tree will be modified by speculation)
+        metadata = {
+            "target_token_map_bool": target_token_map_bool.clone(),
+            "target_token_indices": target_token_indices.clone(),
+            "target_parent_indices": target_parent_indices.clone(),
+            "input_token_map_bool": input_token_map_bool.clone(),
+            "attention_mask": attention_mask.clone(),
+            "orig_tokens": self._tree.tokens[: self._tree.end].clone(),
+            "orig_prefix_len": self._tree.prefix_len,
+            "orig_end": self._tree.end,
+        }
+
+        # Send to server
+        task = asyncio.create_task(
+            self._validator.request(
+                client_idx=self._client_idx,
+                req_idx=req_idx,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                cache_seq_indices=cache_seq_indices,
+                attention_mask=attention_mask,
+                parent_indices=target_parent_indices,
+                prefill=False,
+                prefix=None,
+                speculative_token_id=pipeline_token_id,
+            )
+        )
+
+        return task, metadata
+
+    def _process_verify_result(self, result, metadata):
+        """Compute acceptance from server result using saved metadata.
+
+        Returns (fresh_token_ids, bonus_token_id, n_accepted, best_seq_mask).
+        Uses cloned metadata so this works even after tree was speculatively modified.
+        """
+        selection = result[0]
+        server_e2e_ms = result[2]
+
+        orig_end = metadata["orig_end"]
+        orig_prefix_len = metadata["orig_prefix_len"]
+        target_token_map_bool = metadata["target_token_map_bool"]
+        target_token_indices = metadata["target_token_indices"]
+        target_parent_indices = metadata["target_parent_indices"]
+        input_token_map_bool = metadata["input_token_map_bool"]
+        attention_mask = metadata["attention_mask"]
+        orig_tokens = metadata["orig_tokens"]
+
+        # Build interim token map (server's prediction at each position)
+        interim_t = torch.ones(orig_end, dtype=torch.long, device=self._device)
+        interim_t[input_token_map_bool[:orig_end]] = selection
+
+        # Compare draft tokens vs server predictions at parent positions
+        draft_token_choices = orig_tokens[target_token_map_bool[:orig_end]]
+        target_token_choices = interim_t[target_parent_indices]
+        accept_flags = draft_token_choices == target_token_choices
+
+        accept_indices = target_token_indices[accept_flags]
+
+        # Find best accepted sequence
+        accept_mask = torch.zeros(orig_end, device=self._device)
+        accept_mask[:orig_prefix_len] = 1
+        accept_mask[accept_indices] = 1
+
+        # attention_mask was built from cache_seq_indices slice — map back to orig_end
+        # Rebuild full-size attention for best_seq computation
+        cache_seq_indices = torch.where(input_token_map_bool[:orig_end])[0]
+        n_input = cache_seq_indices.numel()
+        full_attn = torch.zeros(
+            n_input, orig_end, dtype=attention_mask.dtype, device=self._device
+        )
+        full_attn[:, :] = attention_mask[0, 0, :n_input, :orig_end]
+
+        accepted_amask = full_attn * accept_mask.unsqueeze(0)
+        mask_row_sums = full_attn.sum(dim=1).to(torch.long)
+        seq_lengths = accepted_amask.sum(dim=1).to(torch.long)
+        best_seq_idx = (mask_row_sums * (mask_row_sums == seq_lengths)).argmax()
+
+        best_seq_mask = full_attn[best_seq_idx, :orig_end].to(torch.bool)
+
+        # Extract fresh tokens from best sequence
+        fresh_token_indices = (
+            torch.where(best_seq_mask[orig_prefix_len:])[0] + orig_prefix_len
+        )
+        fresh_token_ids = orig_tokens[fresh_token_indices]
+
+        # Bonus token: server's prediction at last accepted position
+        last_accepted_idx = (
+            fresh_token_indices[-1]
+            if fresh_token_indices.numel() > 0
+            else torch.tensor(orig_prefix_len - 1, device=self._device)
+        )
+        bonus_token = interim_t[last_accepted_idx].unsqueeze(0)
+
+        n_accepted = fresh_token_ids.numel() + 1  # fresh + bonus
+
+        # Update EMAs
+        if self._adaptive_proactive:
+            net = getattr(SpecExecClient, '_shared_network_overhead', 5.0)
+            server_rtt_ms = server_e2e_ms + net
+            if SpecExecClient._shared_ema_server_rtt is None:
+                SpecExecClient._shared_ema_server_rtt = server_rtt_ms
+            else:
+                SpecExecClient._shared_ema_server_rtt = (
+                    self._ema_alpha * server_rtt_ms
+                    + (1 - self._ema_alpha) * SpecExecClient._shared_ema_server_rtt
+                )
+
+        return fresh_token_ids, bonus_token, n_accepted, server_e2e_ms
+
+    def _speculative_accept(self):
+        """Speculatively accept the best path through current tree.
+
+        Reorders tree to predicted best path, marks last position as CANDIDATE
+        for further drafting. Returns spec_info for later validation.
+        """
+        end = self._tree.end
+        prefix_len = self._tree.prefix_len
+
+        if end <= prefix_len:
+            return {"predicted_fresh": torch.tensor([], device=self._device),
+                    "predicted_bonus": None, "orig_prefix_len": prefix_len,
+                    "orig_end": end}
+
+        # Find best leaf (deepest with highest logprob)
+        draft_positions = self._tree.positions[prefix_len:end]
+        if draft_positions.numel() == 0:
+            return {"predicted_fresh": torch.tensor([], device=self._device),
+                    "predicted_bonus": None, "orig_prefix_len": prefix_len,
+                    "orig_end": end}
+
+        max_pos = draft_positions.max()
+        deepest_mask = (draft_positions == max_pos)
+        deepest_indices = torch.where(deepest_mask)[0] + prefix_len
+
+        if deepest_indices.numel() > 1:
+            best_idx = self._tree.logprobs[deepest_indices].argmax()
+            best_leaf = deepest_indices[best_idx].item()
+        else:
+            best_leaf = deepest_indices[0].item()
+
+        # Extract predicted fresh tokens
+        seq_mask = self._tree.amask[0, 0, best_leaf, :end].to(torch.bool)
+        fresh_indices = torch.where(seq_mask[prefix_len:])[0] + prefix_len
+        predicted_fresh = self._tree.tokens[fresh_indices].clone()
+
+        spec_info = {
+            "predicted_fresh": predicted_fresh,
+            "orig_prefix_len": prefix_len,
+            "orig_end": end,
+        }
+
+        # Reorder tree to predicted path
+        self._reorder_by_sequence(seq_mask)
+
+        # Mark last position as CANDIDATE for grow_tree to process
+        self._tree.status[self._tree.prefix_len - 1] = self._tree.CANDIDATE
+
+        return spec_info
+
+    def _check_speculation(self, spec_info, actual_fresh, actual_bonus):
+        """Check if our speculative accept matches the actual server result.
+
+        Returns True if tree_N+1 (built after speculation) is valid.
+        """
+        predicted_fresh = spec_info["predicted_fresh"]
+        predicted_bonus = spec_info.get("predicted_bonus", None)
+
+        # Must match: same fresh tokens AND same bonus
+        if predicted_fresh.numel() != actual_fresh.numel():
+            return False
+        if predicted_fresh.numel() > 0 and not (predicted_fresh == actual_fresh).all():
+            return False
+
+        # Check bonus: our predicted bonus must match server's actual bonus
+        if predicted_bonus is None:
+            return False
+        if predicted_bonus.item() != actual_bonus[0].item():
+            return False
+
+        return True
+
+    def _rollback_speculation(self, spec_info, actual_fresh, actual_bonus):
+        """Rollback tree to actual accepted state after failed speculation.
+
+        Truncates tree to actual accepted prefix + bonus, reinitializes for
+        next grow_tree. If KV diverges, re-forwards divergent tokens.
+        """
+        orig_prefix_len = spec_info["orig_prefix_len"]
+        predicted_fresh = spec_info["predicted_fresh"]
+        n_actual = actual_fresh.numel()
+
+        # Find how many leading tokens of our speculation are correct
+        n_match = 0
+        for i in range(min(predicted_fresh.numel(), n_actual)):
+            if predicted_fresh[i] == actual_fresh[i]:
+                n_match += 1
+            else:
+                break
+
+        # New tree state: [orig_prefix | actual_fresh | actual_bonus(CANDIDATE)]
+        new_prefix_len = orig_prefix_len + n_actual + 1  # +1 for bonus
+
+        # Write actual fresh tokens (they may differ from predicted after n_match)
+        for i in range(n_match, n_actual):
+            self._tree.tokens[orig_prefix_len + i] = actual_fresh[i]
+            self._tree.positions[orig_prefix_len + i] = torch.tensor(
+                orig_prefix_len + i, device=self._device
+            )
+            self._tree.parents[orig_prefix_len + i] = torch.tensor(
+                orig_prefix_len + i - 1, device=self._device
+            )
+
+        # Write bonus token
+        bonus_pos = orig_prefix_len + n_actual
+        self._tree.tokens[bonus_pos] = actual_bonus[0]
+        self._tree.positions[bonus_pos] = torch.tensor(bonus_pos, device=self._device)
+        self._tree.parents[bonus_pos] = torch.tensor(bonus_pos - 1, device=self._device)
+
+        # Set tree state: full prefix + bonus as CANDIDATE
+        self._tree.prefix_len = new_prefix_len
+        self._tree.end = new_prefix_len
+        self._tree.status[:new_prefix_len - 1] = self._tree.PROMPT
+        self._tree.status[new_prefix_len - 1] = self._tree.CANDIDATE
+        self._tree.logprobs[new_prefix_len:].zero_()
+        self._tree._data[:, new_prefix_len:].zero_()
+        self._tree._init_attention_mask()
+
+        # Engine KV: positions 0..orig_prefix_len+n_match-1 are correct.
+        # Positions after that need re-forwarding for correct KV.
+        valid_len = orig_prefix_len + n_match
+        if valid_len < new_prefix_len - 1:
+            # Forward divergent sequence (mini-prefill) to populate KV correctly.
+            # These form a causal chain, so batch forward with causal mask works.
+            fwd_start = valid_len
+            fwd_end = new_prefix_len - 1  # exclude bonus (will be forwarded by grow_tree)
+            n_fwd = fwd_end - fwd_start
+            if n_fwd > 0:
+                fwd_indices = torch.arange(fwd_start, fwd_end, device=self._device)
+                fwd_input_ids = self._tree.tokens[fwd_indices].unsqueeze(0)
+                fwd_position_ids = self._tree.positions[fwd_indices].unsqueeze(0)
+                fwd_cache_seq = fwd_indices
+                fwd_cache_batch = torch.zeros(
+                    n_fwd, dtype=torch.long, device=self._device
+                )
+                fwd_attn = self._tree.amask[..., fwd_indices, :]
+
+                self._engine.forward(
+                    input_ids=fwd_input_ids,
+                    position_ids=fwd_position_ids,
+                    cache_batch_indices=fwd_cache_batch,
+                    cache_seq_indices=fwd_cache_seq,
+                    attention_mask=fwd_attn,
+                )
+
+        self._logger.info(
+            "ASYNC: rollback spec failed. predicted=%d actual=%d match=%d "
+            "new_prefix=%d valid_kv=%d fwd=%d",
+            predicted_fresh.numel(), n_actual, n_match,
+            new_prefix_len, valid_len,
+            max(0, new_prefix_len - 1 - valid_len),
+        )
+
+    async def _generate_continuous_async(self, req_idx: int):
+        """Fully async multi-tree pipeline generate loop.
+
+        GPU never idles. Multiple trees in-flight simultaneously:
+        build tree_0 → send_0 → spec_accept → build tree_1 → send_1 → spec_accept → ...
+        Results processed as they arrive. On chain break: discard stale, rollback, restart.
+        """
+        from collections import deque
+        import time as _time
+
+        pending = deque()  # (task, metadata, spec_info, epoch, tree_from_spec)
+        epoch = 0
+        max_pipeline = int(os.environ.get("SPECEDGE_PIPELINE_DEPTH", "2"))
+        eos_flag = False
+        max_total = self._max_new_tokens + self._prefix_tokens.numel()
+        step_idx = 1
+        tree_ready = False  # True when spec_accept has prepared the next tree
+
+        while self._prefix_tokens.numel() < max_total and not eos_flag:
+
+            # --- PRODUCE: fill the pipeline with trees ---
+            current_epoch_pending = sum(1 for *_, e, _ in pending if e == epoch)
+
+            while (
+                current_epoch_pending < max_pipeline
+                and self._prefix_tokens.numel() < max_total
+                and not eos_flag
+            ):
+                # Build tree (needed after rollback or at start; skip if spec prepared it)
+                _did_fresh_grow = not tree_ready
+                if not tree_ready:
+                    self._grow_tree(prefill=False)
+
+                if self._tree.end <= self._tree.prefix_len:
+                    break
+
+                # Pipeline gate: send predicted bonus so server can skip if mismatch
+                _pipeline_tok = None
+                if not _did_fresh_grow and hasattr(self, '_last_predicted_bonus'):
+                    _pipeline_tok = self._last_predicted_bonus
+                task, metadata = self._build_verify_request(req_idx, pipeline_token_id=_pipeline_tok)
+                await asyncio.sleep(0.001)
+
+                # Speculative accept (reorder to predicted path) + grow next tree
+                spec_info = self._speculative_accept()
+                spec_prefix = self._tree.prefix_len
+                candidates = torch.where(
+                    self._tree.status[:self._tree.end] == self._tree.CANDIDATE
+                )[0]
+                if candidates.numel() > 0:
+                    self._grow_tree(prefill=False)
+
+                # Identify predicted bonus: highest-logprob depth-1 child
+                depth1_mask = (
+                    self._tree.parents[spec_prefix:self._tree.end] == spec_prefix - 1
+                )
+                if depth1_mask.any():
+                    child_indices = torch.where(depth1_mask)[0] + spec_prefix
+                    best_child = child_indices[
+                        self._tree.logprobs[child_indices].argmax()
+                    ]
+                    spec_info["predicted_bonus"] = self._tree.tokens[best_child].clone()
+                    self._last_predicted_bonus = self._tree.tokens[best_child].clone()
+                else:
+                    spec_info["predicted_bonus"] = None
+                    self._last_predicted_bonus = None
+
+                # Track whether this tree was built from speculation (skipped grow)
+                is_from_spec = not _did_fresh_grow
+                pending.append((task, metadata, spec_info, epoch, is_from_spec))
+                tree_ready = True
+                current_epoch_pending += 1
+
+            # --- CONSUME: process one result ---
+            if not pending:
+                break
+
+            # Wait for the oldest result
+            t_wait_start = _time.perf_counter()
+            task, meta, spec, task_epoch, tfspec = pending[0]
+            result = await task
+            pending.popleft()
+            t_wait_end = _time.perf_counter()
+            wait_ms = (t_wait_end - t_wait_start) * 1000
+
+            # Discard stale results (from before chain break)
+            if task_epoch < epoch:
+                self._logger.debug("ASYNC: discarding stale result (epoch %d < %d)", task_epoch, epoch)
+                continue
+
+            # Process result — handle server pipeline gate (empty response)
+            if result[0].numel() == 0:
+                # Server skipped this request (pipeline gate: previous speculation failed)
+                # Treat as chain break: rollback tree state to last confirmed prefix
+                self._logger.info("ASYNC: server pipeline gate, chain break")
+                epoch += 1
+                tree_ready = False
+                # Reset tree to last confirmed state (prefix only)
+                self._tree.end = self._tree.prefix_len
+                self._tree.status[:self._tree.prefix_len] = self._tree.PROMPT
+                if self._tree.prefix_len > 0:
+                    self._tree.status[self._tree.prefix_len - 1] = self._tree.CANDIDATE
+                self._tree._init_attention_mask()
+                continue
+
+            actual_fresh, bonus_token, n_accepted, server_e2e_ms = (
+                self._process_verify_result(result, meta)
+            )
+
+
+            # Extract server's actual bonus from response (for pipeline gate)
+            _server_bonus_bytes = result[7] if len(result) > 7 else b""
+            if _server_bonus_bytes:
+                import numpy as np
+                self._server_reported_bonus = torch.tensor(
+                    [int(np.frombuffer(_server_bonus_bytes, dtype=np.int64)[0])],
+                    device=self._device,
+                )
+
+            # Check speculation validity
+            speculation_valid = self._check_speculation(spec, actual_fresh, bonus_token)
+
+            if speculation_valid:
+                # Valid: output only fresh (no bonus). Bonus will be first accepted
+                # token of next step → keeps tree.prefix_len aligned with prefix_tokens.
+                # tree.prefix_len = orig + n_fresh (from spec_accept reorder)
+                # prefix_tokens += n_fresh → match!
+                output_tokens = actual_fresh
+                self._logger.info(
+                    "ASYNC: speculation VALID! accepted=%d epoch=%d pending=%d",
+                    n_accepted, epoch, len(pending),
+                )
+            else:
+                # Invalid: output fresh + bonus (no next spec step to absorb bonus)
+                # tree.prefix_len = orig + n_actual + 1 (from rollback)
+                # prefix_tokens += n_actual + 1 → match!
+                output_tokens = torch.cat([actual_fresh, bonus_token], dim=0)
+                epoch += 1
+                self._rollback_speculation(spec, actual_fresh, bonus_token)
+                tree_ready = False
+                self._logger.info(
+                    "ASYNC: chain BREAK. epoch=%d, discarding %d pending",
+                    epoch, len(pending),
+                )
+
+            # Output confirmed tokens
+            self._prefix_tokens = torch.cat(
+                [self._prefix_tokens, output_tokens.unsqueeze(0)], dim=-1
+            )
+
+            self._logger.info(
+                "ASYNC_DEBUG: step=%d tfspec=%s valid=%s added=%s bonus=%s "
+                "prefix_len_now=%d tree_prefix=%d tree_end=%d",
+                step_idx, tfspec, speculation_valid,
+                output_tokens.tolist()[:5], bonus_token.tolist(),
+                self._prefix_tokens.numel(), self._tree.prefix_len, self._tree.end,
+            )
+
+            # EOS check
+            eos_positions = (output_tokens == self._tokenizer.eos_token_id).nonzero()
+            if eos_positions.numel() > 0:
+                eos_idx = eos_positions[0, 0].item()
+                trim = output_tokens.numel() - eos_idx - 1
+                if trim > 0:
+                    self._prefix_tokens = self._prefix_tokens[:, :-trim]
+                eos_flag = True
+
+            # Log
+            self._result_logger.log({
+                "client_idx": self._client_idx,
+                "req_idx": req_idx,
+                "step_idx": step_idx,
+                "draft": {"forward": [], "end_to_end": 0},
+                "target": {
+                    "client_preprocess": 0,
+                    "client_wait": wait_ms,
+                    "client_postprocess": 0,
+                    "end_to_end": wait_ms,
+                    "prefill": 0,
+                    "proactive": False,
+                    "prev_proactive": False,
+                    "proactive_depth_reduction": 0,
+                    "server_e2e_ms": server_e2e_ms,
+                    "phase": "async",
+                    "speculation_valid": speculation_valid,
+                    "pipeline_depth": current_epoch_pending,
+                },
+                "num_accepted_tokens": n_accepted,
+            })
+            step_idx += 1
+
+        self._logger.info(
+            "ASYNC: finished req_idx=%d, steps=%d, eos=%s",
+            req_idx, step_idx, eos_flag,
+        )
