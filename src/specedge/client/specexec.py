@@ -1,4 +1,5 @@
 import asyncio
+import os
 from typing import Optional
 
 import numpy as np
@@ -9,6 +10,7 @@ import util
 from config import SpecEdgeClientConfig as config
 from specedge.client.proactive import SpecExecProactiveDraft
 from specedge.network.grpc import GrpcClientController
+from specedge.network.tcp import TcpClientController
 from specedge.tree import Tree
 
 
@@ -73,11 +75,20 @@ class SpecExecClient:
             dtype=self._dtype,
             max_len=self._engine.max_len,
         )
-        self._validator = GrpcClientController(
-            host=config.host,
-            device=self._device,
-            additional_latency_ms=getattr(config, 'additional_latency_ms', 0),
-        )
+        _use_tcp = os.environ.get("SPECEDGE_USE_TCP", "0") == "1"
+        if _use_tcp:
+            self._validator = TcpClientController(
+                host=config.host,
+                device=self._device,
+                additional_latency_ms=getattr(config, 'additional_latency_ms', 0),
+            )
+            self._logger.info("Using TCP transport (port %d)", self._validator._tcp_port)
+        else:
+            self._validator = GrpcClientController(
+                host=config.host,
+                device=self._device,
+                additional_latency_ms=getattr(config, 'additional_latency_ms', 0),
+            )
 
         self._proactive_client: Optional[SpecExecProactiveDraft] = None
         if self._proactive_type != "disabled":
@@ -905,6 +916,28 @@ class SpecExecClient:
             if target_parent_indices.numel() > 0:
                 input_token_map_bool[target_parent_indices] = True
 
+            # No candidates and no gap: nothing to validate, return bonus token only
+            if target_token_indices.numel() == 0 and gap_tokens is None:
+                self._logger.info("No candidates to validate, returning bonus token only")
+                # Just accept the proactive bonus token if available
+                fresh = torch.tensor([], dtype=torch.long, device=self._device)
+                stats = {
+                    "preprocess_t": preprocess_t.elapsed,
+                    "wait_t": 0.0,
+                    "postprocess_t": 0.0,
+                    "num_accepted_tokens": 0,
+                    "prefill": 0,
+                    "previous_proactive": self._previous_proactive_draft,
+                    "proactive": self._proactive_draft,
+                    "proactive_depth_reduction": 0,
+                    "proactive_actual_depth": 0,
+                    "proactive_time_budget": SpecExecClient._shared_proactive_time_budget,
+                    "ema_server_rtt": SpecExecClient._shared_ema_server_rtt if self._adaptive_proactive else None,
+                    "server_e2e_ms": 0.0,
+                    "proactive_draft": 0.0,
+                }
+                return fresh, stats
+
             # Gap-only request: no tree candidates, just send gap tokens
             # for server verification. Build minimal valid tree input.
             if target_token_indices.numel() == 0 and gap_tokens is not None:
@@ -1009,7 +1042,8 @@ class SpecExecClient:
             prefix = self._prompt if prefill else None
 
             import time as _time
-            t_request_sent = _time.perf_counter()
+            _vt0 = _time.perf_counter()
+            t_request_sent = _vt0
 
             target_result = asyncio.create_task(
                 self._validator.request(
@@ -1026,7 +1060,9 @@ class SpecExecClient:
                     gap_start_position=self._pre_edge_prefix_len if gap_tokens is not None else 0,
                 )
             )
+            _vt1 = _time.perf_counter()
             await asyncio.sleep(0.00001)
+            _vt2 = _time.perf_counter()
 
             proactive_depth_reduction = 0
             proactive_draft_t = 0.0
@@ -1046,26 +1082,49 @@ class SpecExecClient:
                         time_budget=SpecExecClient._shared_proactive_time_budget,
                     )
                 proactive_draft_t = _pro_t.elapsed
+            _vt3 = _time.perf_counter()
 
             # Check if server finished during proactive (before awaiting)
             _server_done_early = target_result.done()
 
             result = target_result.result() if _server_done_early else await target_result
+            _vt4 = _time.perf_counter()
             selection, prefill_cnt, server_e2e_ms = result[0], result[1], result[2]
+
+            if os.environ.get("SPECEDGE_PROFILE") == "1":
+                self._logger.info(
+                    "VALIDATE_DETAIL: create_task=%.2f sleep=%.2f proactive=%.2f "
+                    "await_result=%.2f total=%.2f server_done_early=%s server_fwd=%.1fms",
+                    (_vt1-_vt0)*1000, (_vt2-_vt1)*1000, (_vt3-_vt2)*1000,
+                    (_vt4-_vt3)*1000, (_vt4-_vt0)*1000,
+                    _server_done_early, server_e2e_ms,
+                )
             gap_accepted = result[3] if len(result) > 3 else 0
             gap_total_returned = result[4] if len(result) > 4 else 0
             gap_corrected = result[5] if len(result) > 5 else None
 
             # Update EMAs for adaptive proactive and/or dynamic offload
             if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:
-                total_wait_ms = (_time.perf_counter() - t_request_sent) * 1000
-                # Estimate RTT from server_e2e + network overhead.
-                # Network overhead: when server is bottleneck (proactive < RTT),
-                # network = total_wait - server_e2e. Otherwise use last known.
-                if not _server_done_early:
-                    # Server was bottleneck — can measure network overhead
-                    network_ms = total_wait_ms - server_e2e_ms
-                    SpecExecClient._shared_network_overhead = network_ms
+                _t_after_result = _time.perf_counter()
+                total_wait_ms = (_t_after_result - t_request_sent) * 1000
+                # Measure how long we actually waited for server AFTER proactive finished.
+                # If await_result is short → server was already done → proactive was bottleneck.
+                # If await_result is long → server was bottleneck → can measure network overhead.
+                await_result_ms = (_t_after_result - _vt3) * 1000 if os.environ.get("SPECEDGE_PROFILE") == "1" else (total_wait_ms - proactive_draft_t - 2.0)
+                server_was_bottleneck = _server_done_early or await_result_ms > 5.0
+
+                if server_was_bottleneck:
+                    # Server genuinely slower than proactive — network = await_result - (server - proactive overlap)
+                    # Simpler: network = total_wait - server_e2e - proactive (when they don't overlap)
+                    # But they DO overlap. Better: network ≈ await_result only.
+                    # await_result = time after proactive until server response received
+                    # = server_remaining + network_return
+                    # server_remaining = server_e2e - proactive (if proactive < server)
+                    # network = await_result - max(server_e2e - proactive_draft_t, 0)
+                    server_remaining = max(server_e2e_ms - proactive_draft_t, 0)
+                    network_ms = await_result_ms - server_remaining
+                    SpecExecClient._shared_network_overhead = max(network_ms, 1.0)
+
                 # RTT = server_e2e + network overhead (always available)
                 net = getattr(SpecExecClient, '_shared_network_overhead', 5.0)
                 server_rtt_ms = server_e2e_ms + net

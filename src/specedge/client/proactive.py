@@ -52,7 +52,8 @@ class SpecExecProactiveDraft:
             self._get_best_bonus_token_candidate()
         )
         _leaf_t1 = _time.perf_counter()
-        self._logger.debug("LEAF_FWD: %.1fms", (_leaf_t1-_leaf_t0)*1000)
+        leaf_fwd_cost = (_leaf_t1 - _leaf_t0) * 1000
+        self._logger.debug("LEAF_FWD: %.1fms", leaf_fwd_cost)
 
         if best_token_idx is None or best_token_id is None:
             self._logger.debug("No candidate token found.")
@@ -116,6 +117,8 @@ class SpecExecProactiveDraft:
         actual_depth = growth_start  # levels grown so far (cached counts as 1)
         for idx in range(growth_start, effective_max):
             # Time-budget check: will this iteration exceed budget?
+            # Always allow at least 1 growth iteration (min_depth=1) to ensure
+            # proactive tree has candidates for next step.
             if time_budget is not None and iteration_costs:
                 elapsed = (_time.perf_counter() - draft_start) * 1000
                 est_next = sum(iteration_costs) / len(iteration_costs)

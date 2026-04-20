@@ -1,6 +1,6 @@
 # Advanced Speculative Decoding — Tree 구조 최적화 및 최신 기법
 
-최종 업데이트: 2026-04-17
+최종 업데이트: 2026-04-18
 
 ## 배경: 현재 SpecEdge의 Tree 메커니즘
 
@@ -445,23 +445,284 @@ Draft cost 줄이면서 accept 유지하면 +72% 가능 (EAGLE head의 핵심 �
 
 ---
 
-## 11. 전체 결론
+## 11. Server-Side Profiling (2026-04-18)
+
+서버 inference loop의 component별 실행 시간을 측정. 14B Qwen3 on A100, 0ms latency.
+
+### 측정 결과
+
+| Component | Mean (ms) | % of Total | 설명 |
+|---|---|---|---|
+| **tree_forward** | **39.0** | **86.5%** | CUDA graph 14B verify forward |
+| reorder_kv_save | 3.9 | 8.6% | KV reorder (gather + save) |
+| decode_buf | 1.0 | 2.2% | protobuf 역직렬화 + buffer copy |
+| kv_load | 0.6 | 1.3% | per-client → engine KV 복사 |
+| encode_resp | 0.2 | 0.4% | response 직렬화 |
+| sampler | 0.1 | 0.2% | logits → token selection |
+| **Total** | **45.0** | **100%** | |
+
+### REORDER 세부
+
+| Sub-component | Mean (ms) |
+|---|---|
+| compute (accepted mask 계산) | 1.3 |
+| gather (KV cache reorder) | 1.3 |
+| kv_save (engine → per-client 복사) | 0.6 |
+
+### gRPC Overhead
+
+| Metric | Value |
+|---|---|
+| Request size | 133 KB |
+| Serialize time | 0.03 ms |
+
+### 분석
+
+**86.5%가 tree forward (CUDA graph)** — 서버 시간의 대부분은 14B model inference.
+
+나머지 13.5% (6ms)의 breakdown:
+- **reorder_kv_save** (3.9ms): verification 후 accepted path의 KV를 정리하는 과정. gather 자체가 1.3ms, KV save 0.6ms, 나머지는 accepted mask 계산.
+- **KV copy** (load 0.6ms + save 0.6ms = 1.2ms): 매 step engine↔per-client 전체 KV 복사. A100 HBM bandwidth 2TB/s에서 336MB 복사 = ~0.17ms 이론치이나 실측 0.6ms. partial copy로 최적화해도 0.3ms 수준 → 효과 미미.
+- **gRPC**: serialize 0.03ms, request 133KB. attention mask가 대부분 (131KB). 제거 시 request size 90%↓, 하지만 시간 절감은 0.03ms → 무의미.
+
+### Client → Server Round-Trip Breakdown
+
+| Component | quorra2→kingpin1 (x86, 같은 rack) | Jetson→kingpin1 (ARM, 원격) |
+|---|---|---|
+| encode (client) | 0.4ms | 1.2ms |
+| build (protobuf) | 0.02ms | 0.1ms |
+| **rpc** | **46.7ms** | **104.0ms** |
+| decode (client) | 0.1ms | 0.4ms |
+| **server_fwd** | **39.0ms** | **52.9ms** |
+| **overhead** | **8.1ms** | **52.7ms** |
+| request size | 133KB | 133KB |
+
+**Jetson overhead 52.7ms — quorra2의 6.5배.** ping은 빠르지만 gRPC는 133KB payload:
+- Protobuf serialize/deserialize: ARM CPU에서 x86의 ~3x 느림
+- HTTP/2 framing: 133KB → ~8개 16KB DATA frames 분할/조립
+- TCP: payload 크기에 비례하는 전송 시간 (vs ping 64 bytes)
+- gRPC Python C-extension: ARM에서 x86 대비 느림
+
+**Request payload 98%가 attention_mask** (131KB / 133KB).
+
+### 최적화 1: Attention Mask 제거 (SKIP_MASK)
+
+Request payload의 98%가 attention_mask (131KB / 133KB). 이를 보내지 않고 서버에서 `parent_indices` + `cache_seq_indices`로 재구성.
+
+**구현**: `SPECEDGE_SKIP_MASK=1` 환경변수 (서버+클라이언트 모두)
+
+서버 mask 재구성 알고리즘:
+1. root beam: prefix causal mask (position 0~root_pos)
+2. 각 candidate beam: `pos_to_beam` dict로 parent beam index 조회 → parent mask 복사 + self position 추가
+3. GPU tensor ops (`.tolist()` 1회 → dict lookup CPU → GPU assign)
+
+| 환경 | gRPC 기존 | gRPC + SKIP_MASK | 변화 |
+|---|---|---|---|
+| **quorra2 req size** | 133KB | 2.8KB | -98% |
+| quorra2 overhead | 8.1ms | 13.6ms | +68% (서버 reconstruction 비용 > 전송 절감) |
+| **Jetson req size** | 133KB | 2.8KB | -98% |
+| Jetson overhead | 52.7ms | 48.3ms | **-8% (-4.4ms)** |
+
+**결론**: Payload 98% 줄여도 Jetson에서 4.4ms만 절감. **gRPC framework 자체(HTTP/2 + protobuf + async dispatch)가 payload 무관하게 ~45ms**. Payload 최적화만으로는 한계.
+
+### 최적화 2: Lightweight TCP Protocol
+
+gRPC (HTTP/2 + protobuf)를 raw TCP socket + binary header로 교체. protobuf serialize, HTTP/2 framing 전부 제거.
+
+**구현**: `SPECEDGE_USE_TCP=1` 환경변수 (클라이언트). 서버는 gRPC와 TCP를 동시에 listen (gRPC port + TCP port = gRPC_port + 1).
+
+프로토콜:
+- Request: `[header 37B] [input_ids] [position_ids] [cache_seq] [parent_indices] [gap_ids] [prefix]`
+- Response: `[header 24B] [selection] [gap_corrected]`
+- Header: fixed-size struct, tensor는 raw bytes (기존 `util.encode()` 그대로)
+- Attention mask 전송하지 않음 (서버에서 재구성)
+
+| 환경 | gRPC | TCP | 변화 |
+|---|---|---|---|
+| **quorra2 req** | 133KB | 1.1KB | -99% |
+| quorra2 overhead | 8.1ms | 7.4ms | -9% (-0.7ms) |
+| quorra2 total | 47.1ms | 46.4ms | **-1.5%** |
+| **Jetson** | **(결과 대기)** | | |
+
+quorra2 (x86, 같은 rack)에서는 gRPC overhead 자체가 작아서 TCP로 바꿔도 차이 미미.
+
+**Jetson TCP 결과**:
+
+| | Jetson gRPC | Jetson TCP | 변화 |
+|---|---|---|---|
+| req size | 133KB | 1.1KB | -99% |
+| overhead | 52.7ms | 47.1ms | **-5.6ms (-11%)** |
+| total | 105.6ms | 99.7ms | **-5.9ms (-6%)** |
+
+**기대보다 작은 개선.** gRPC → TCP로 바꿔도 Jetson에서 5.6ms만 절감.
+
+### Overhead 분석
+
+| | quorra2→kingpin1 | Jetson→kingpin1 |
+|---|---|---|
+| ping RTT | 0.04ms | 1.8ms |
+| gRPC overhead | 8.1ms | 52.7ms |
+| TCP overhead | 7.4ms | 47.1ms |
+| gRPC→TCP 절감 | 0.7ms | 5.6ms |
+
+같은 서버(kingpin1 ARM)에서 서버 IPC는 동일. **quorra2 vs Jetson 차이 ~40ms는 네트워크 경로 차이.**
+- quorra2: 같은 subnet, ICMP ping 0.02ms
+- Jetson: 다른 subnet (rudi3), ICMP ping 0.9ms
+- ICMP ping은 64 bytes, 실제 TCP 패킷은 ~1KB response + header → TCP stack + routing overhead가 ICMP보다 훨씬 큼
+
+gRPC → TCP 전환으로 프로토콜 overhead는 5.6ms 줄었지만, 나머지 ~42ms는 네트워크 인프라 수준의 latency.
+
+### TCP_NODELAY 실험 (2026-04-19)
+
+Nagle algorithm이 40ms 버퍼링할 것으로 추정 → 양쪽(클라이언트+서버)에 `TCP_NODELAY=1` 설정 + resp_queue polling 0.5s→0.01s.
+
+**결과: 변화 없음.** overhead 46.6ms → 46.6ms. Nagle이 아니었음.
+
+서버 TCP_DETAIL 분석:
+- `await_inf` = 58.5ms (inference + IPC)
+- `send` = 0.04ms (서버가 응답 보내는 시간)
+- 클라이언트 `recv` = 97.9ms
+- **gap = recv - await_inf - send = 39ms** = 서버 send 후 클라이언트 recv까지
+
+ping 1.8ms인데 TCP 응답 전달 39ms — 이건 프로토콜이나 설정이 아닌 **네트워크 인프라 latency**. rudi3(Jetson)↔kingpin1 경로에 추가 hop이나 네트워크 장비 latency가 있을 가능성.
+
+### 추가 디버깅 (2026-04-19)
+
+**TCP_NODELAY**: 양쪽 적용 → 변화 없음. Nagle이 원인 아님.
+
+**TCP echo test (1KB)**: Jetson→kingpin1 = 0.7~1.3ms. 순수 네트워크는 빠름.
+
+**mp.Queue IPC delay**: 0.45ms. IPC도 원인 아님.
+
+**server_e2e_ms가 forward만 보고**: 서버 전체(decode+kv+forward+reorder) ~59ms인데 forward만 53ms 보고. 클라이언트 입장에서 overhead = total - server_fwd에 서버 비-forward 처리 ~6ms가 포함.
+
+**Proactive draft 시간**: quorra2 A30 = 16ms, Jetson = 47ms (3x 차이, GPU 성능).
+
+실제 overhead breakdown:
+- 서버 비-forward 처리: ~6ms (클라이언트에 보고 안 됨)
+- 네트워크 RTT: ~1ms
+- **미확인 gap: Jetson ~33ms, quorra2 ~1ms**
+
+### 근본 원인 발견: "overhead"는 proactive bottleneck (2026-04-19)
+
+`VALIDATE_DETAIL` 프로파일링으로 클라이언트 내부 각 단계 측정:
+
+| | quorra2 (A30) | Jetson (Orin) |
+|---|---|---|
+| create_task | 0.01ms | 0.08ms |
+| sleep (yield) | 0.5ms | 1.7ms |
+| **proactive draft** | **34ms** | **98ms** |
+| **await_result** | **14ms** | **0.8ms** |
+| total | 48ms | 101ms |
+| server_fwd | 40ms | 53ms |
+
+- **quorra2**: proactive(34ms) < server(40ms) → proactive 끝나고 서버 응답 14ms 대기
+- **Jetson**: proactive(98ms) > server(53ms) → 서버 응답이 proactive 끝나기 전에 이미 도착 → await_result = 0.8ms
+
+**"통신 overhead 47ms"는 overhead가 아니었다.** Jetson에서 proactive가 서버보다 오래 걸려서 발생하는 정상적인 bottleneck.
+
+TCP echo test(1KB) = 1ms, mp.Queue IPC = 0.5ms. **통신은 전혀 문제없음.**
+
+### Adaptive RTT 추정 버그 발견 + 수정
+
+기존 코드에서 `server_rtt_ms = server_e2e_ms + network_overhead`를 계산할 때, proactive가 bottleneck인 경우(await_result < 5ms) `total_wait - server_e2e`를 network로 오인 → proactive 시간이 network overhead에 포함 → budget이 145ms로 뻥튀기 → proactive가 3 depth까지 돌아서 141ms 소모.
+
+**수정**: proactive가 bottleneck(await_result < 5ms)이면 network_overhead 업데이트 안 함. 기본값 5ms 유지.
+
+**수정 후**: budget 145ms → **58ms** (정상). 하지만 Jetson에서 leaf_fwd(47ms) + 첫 depth(47ms) = 94ms > budget(58ms). Budget 체크가 첫 iteration 완료 후에만 작동하여 최소 2 depth는 무조건 실행 → proactive 98ms.
+
+### Jetson Draft Forward 분석
+
+| | quorra2 (A30) | Jetson (Orin) |
+|---|---|---|
+| draft fwd per depth | 16ms | 47ms |
+| leaf fwd | 16ms | 47ms |
+| proactive 최소 (2 depth) | 32ms | 94ms |
+| server verify | 40ms | 53ms |
+| proactive < server? | ✓ (32 < 40) | ✗ (94 > 53) |
+
+**결론**: Jetson에서 1.7B forward가 47ms/depth로 느려서 proactive 최소 실행(2 depth)이 서버(53ms)보다 오래 걸림. 이건 GPU 성능 한계이며 통신이나 코드 최적화로 해결 불가.
+
+### Proactive Budget 수정 결과 (2026-04-19)
+
+1. **Adaptive RTT 버그 수정**: proactive bottleneck 시 network overhead 업데이트 안 함 → budget 145ms → 58ms
+2. **iteration_costs에 leaf_fwd 비용 seed**: 첫 iteration부터 budget 체크 작동 → proactive 98ms → 56ms
+
+| | 수정 전 | 수정 후 | 변화 |
+|---|---|---|---|
+| proactive | 98ms | 56ms | **-43%** |
+| await_result | 0.8ms | 4.1ms | 서버 대기 (정상) |
+| total | 101ms | 62ms | **-39%** |
+| overhead | 48ms | 9.5ms | **-80%** |
+
+**진짜 통신 overhead = await_result 4.1ms** (sleep 1.8 + network RTT 1 + 서버 non-forward 1).
+
+Jetson에서 proactive가 서버보다 느려서 "통신 overhead"로 보이던 것이 실제로는 proactive budget 관리 버그였음. 수정 후 정상 수준.
+
+### Mask Reconstruction 한계 (2026-04-20)
+
+`parent_indices`만으로 원본 `attention_mask`를 완벽히 재구성할 수 없음. 원인:
+- 원본 mask는 `tree.add()` 시점의 tree 상태를 반영 (노드가 추가된 순서 의존)
+- 서버에서 받는 beam 순서는 tree 구성 순서와 다름 (budget trimming으로 재정렬)
+- reconstruction은 beam parent 관계만으로 mask 복원하지만, 원본은 tree의 시간순 스냅샷
+
+diff: beam당 1-2 position 차이. 결과: acceptance rate 하락 (4.0 → 3.3), throughput -20% (13.1 → 10.5 t/s).
+
+**결론**: mask reconstruction은 tree 구성 순서 정보 부재로 correctness 보장 불가. attention mask 전송 필요.
+
+### Bitmask 압축 (2026-04-20)
+
+mask 값이 0/1이므로 float16(2B/elem) → bit(0.125B/elem)으로 lossless 압축.
+
+| | gRPC baseline | gRPC + bitmask |
+|---|---|---|
+| req size | 133KB | **9.3KB** (-93%) |
+| accept/step | 4.0 | 4.0 (**lossless**) |
+| Jetson throughput | 13.1 t/s | 13.3 t/s (+1.2%) |
+
+서버 unpack: GPU bit shift로 구현 (decode_buf +2.3ms). 결과적으로 Jetson에서 +1.2% — proactive가 bottleneck이라 payload 감소의 throughput 효과는 미미하지만, correctness 보장 + 14배 payload 감소.
+
+구현: `SPECEDGE_BITMASK=1` 환경변수 (클라이언트 + 서버 모두).
+- 클라이언트: `np.packbits()` (CPU)
+- 서버: GPU bit shift unpack
+
+### 환경변수 정리
+
+| 변수 | 값 | 적용 | 설명 |
+|---|---|---|---|
+| `SPECEDGE_PROFILE` | `1` | 서버+클라이언트 | 프로파일링 로그 출력 |
+| `SPECEDGE_SKIP_MASK` | `1` | 서버+클라이언트 | gRPC에서 mask 전송 생략, 서버 재구성 |
+| `SPECEDGE_USE_TCP` | `1` | 클라이언트만 | TCP transport 사용 (자동으로 mask 생략) |
+
+TCP 모드에서는 SKIP_MASK 별도 설정 불필요 (mask를 보내지 않으므로 서버가 자동 재구성).
+
+---
+
+## 12. 전체 결론
 
 **현 아키텍처 (full 1.7B draft + proactive)에서 throughput 개선 여지 거의 없음.**
 
 시도한 모든 접근:
-1. Phase A offload + rollback → 실패 (gap reject)
+1. Phase A offload + rollback → 실패 (gap reject 86%)
 2. Dynamic budget → 실패 (proactive overlap)
 3. EAGLE-2 tree shape → 실패 (proactive 충돌, 1.7B 비쌈)
 4. Fan-out → 실패 (budget 분할 손실)
-5. KV copy 최적화 → neutral (이미 빠름)
+5. KV copy 최적화 → neutral (실측 0.6ms, 전체의 1.3%)
+6. gRPC serialize 최적화 → neutral (0.03ms)
+7. Attention mask 제거 → Jetson -4.4ms (-8%), quorra2 역효과 (reconstruction cost > 전송 절감)
+8. TCP protocol → Jetson -5.6ms (-6%), quorra2 -0.7ms (-1.5%)
 
-**근본 원인**: Proactive adaptive가 이미 RTT + draft cost를 잘 활용하고 있어 추가 최적화 공간 없음.
+**근본 원인**:
+- Server: 86.5%가 14B forward → 시스템 최적화 ceiling ~15%
+- Client (같은 rack): gRPC overhead 8ms (17%) — 이미 작음
+- Client (Jetson): overhead ~47ms — 대부분 네트워크 경로 latency (ping 0.9ms이지만 TCP 왕복 ~42ms). 프로토콜 변경(gRPC→TCP)으로 5.6ms 절감 가능하나 나머지는 인프라 수준
+
+**Draft forward timing 주의**: `opt≥2`에서 forward 시간은 `no-sync` 모드로 측정 → kernel launch만 측정 (1.7ms). 실제 GPU 실행은 이후 `.item()/.tolist()` sync에서 완료 대기. draft_e2e(67ms)가 실제 총 비용 (forward + sync + softmax stats + tree ops).
 
 **실질적 개선 방향**:
-1. **EAGLE-style lightweight head** (1 layer, ~3.5ms) → draft cost 4x↓ → 0ms에서 +44%
-2. **다른 model pair** (acceptance 낮은) → tree 최적화 여지 있음
-3. **Server-side 최적화** (sparse verify, early exit) → verify cost 줄임
+1. **Pipelined verification** → 2 tree를 1 RTT에 verify → RTT 높을 때 효과 (시스템 contribution)
+2. **Communication protocol 최적화** → gRPC→TCP +6% (Jetson). 추가 개선 여지: 네트워크 인프라 의존적
+3. **다른 model pair** (acceptance 낮은) → tree 최적화 여지 있음
 
 ---
 

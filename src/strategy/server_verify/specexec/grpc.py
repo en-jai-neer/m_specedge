@@ -41,6 +41,149 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         self._resp_queue_task = self._loop.create_task(self._init_resp_queue_loop())
         self._init_inference_loop()
 
+        # Start TCP server alongside gRPC (port = gRPC port + 1)
+        self._tcp_server = None
+        self._tcp_clients = {}  # client_idx → (reader, writer)
+        grpc_port = int(os.environ.get("SPECEDGE_SERVER_PORT", "8000"))
+        self._tcp_port = grpc_port + 1
+        self._loop.create_task(self._start_tcp_server())
+
+    async def _start_tcp_server(self):
+        """Start TCP server for lightweight protocol (parallel to gRPC)."""
+        import struct
+
+        _req_hdr = struct.Struct("!ii?i6I")  # 37 bytes
+        _resp_hdr = struct.Struct("!IifiiI")  # 24 bytes
+
+        async def _read_exact(reader, n):
+            data = b""
+            while len(data) < n:
+                chunk = await reader.read(n - len(data))
+                if not chunk:
+                    raise ConnectionError("TCP client disconnected")
+                data += chunk
+            return data
+
+        async def _handle_client(reader, writer):
+            import socket
+            import time as _time
+            addr = writer.get_extra_info('peername')
+            # Disable Nagle algorithm for low-latency response sends
+            sock = writer.get_extra_info('socket')
+            if sock is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._logger.info("TCP client connected from %s (TCP_NODELAY=1)", addr)
+            try:
+                while True:
+                    _t0 = _time.perf_counter()
+
+                    # Read request header
+                    hdr_bytes = await _read_exact(reader, _req_hdr.size)
+                    _t1 = _time.perf_counter()
+
+                    (client_idx, req_idx, prefill, gap_start,
+                     n_input, n_pos, n_css, n_parent, n_gap, n_prefix) = _req_hdr.unpack(hdr_bytes)
+
+                    # Read body
+                    body_size = n_input + n_pos + n_css + n_parent + n_gap + n_prefix
+                    body = await _read_exact(reader, body_size) if body_size > 0 else b""
+                    _t2 = _time.perf_counter()
+
+                    # Parse fields
+                    off = 0
+                    input_bytes = body[off:off+n_input]; off += n_input
+                    pos_bytes = body[off:off+n_pos]; off += n_pos
+                    css_bytes = body[off:off+n_css]; off += n_css
+                    parent_bytes = body[off:off+n_parent]; off += n_parent
+                    gap_bytes = body[off:off+n_gap]; off += n_gap
+                    prefix_str = body[off:off+n_prefix].decode("utf-8") if n_prefix > 0 else None
+
+                    # Validate: reject empty/corrupt requests
+                    if n_input == 0 or n_pos == 0 or n_css == 0:
+                        self._logger.warning(
+                            "TCP: rejecting corrupt request (input=%d pos=%d css=%d), closing",
+                            n_input, n_pos, n_css,
+                        )
+                        break
+
+                    # Build protobuf request (reuse existing inference pipeline)
+                    request = specedge_pb2.ValidateRequest(
+                        client_idx=client_idx,
+                        req_idx=req_idx,
+                        input_ids=input_bytes,
+                        position_ids=pos_bytes,
+                        cache_seq_indices=css_bytes,
+                        parent_indices=parent_bytes,
+                        attention_mask=b"",  # TCP mode always skips mask
+                        prefill=prefill,
+                        prefix=prefix_str,
+                        gap_token_ids=gap_bytes,
+                        gap_start_position=gap_start,
+                    )
+                    _t3 = _time.perf_counter()
+
+                    # Submit to inference queue
+                    fut = asyncio.Future()
+                    with self._resp_lock:
+                        self._resp_futures[client_idx] = fut
+
+                    if self._additional_latency_ms > 0:
+                        await asyncio.sleep(self._additional_latency_ms / 1000)
+
+                    serialized = request.SerializeToString()
+                    _t4 = _time.perf_counter()
+
+                    self._recv_queue.put(serialized)
+                    _t5 = _time.perf_counter()
+
+                    resp_data = await asyncio.wait_for(fut, timeout=5.0)
+                    _t6 = _time.perf_counter()
+
+                    if self._additional_latency_ms > 0:
+                        await asyncio.sleep(self._additional_latency_ms / 1000)
+
+                    # Unpack response
+                    selection = resp_data[0]
+                    prefill_cnt = resp_data[1]
+                    server_fwd_ms = resp_data[2]
+                    gap_accepted = resp_data[3] if len(resp_data) > 3 else 0
+                    gap_total = resp_data[4] if len(resp_data) > 4 else 0
+                    gap_corrected = resp_data[5] if len(resp_data) > 5 else b""
+
+                    # Send response
+                    gc_bytes = gap_corrected if isinstance(gap_corrected, bytes) else b""
+                    resp_header = _resp_hdr.pack(
+                        len(selection), prefill_cnt, server_fwd_ms,
+                        gap_accepted, gap_total, len(gc_bytes),
+                    )
+                    writer.write(resp_header + selection + gc_bytes)
+                    await writer.drain()
+                    _t7 = _time.perf_counter()
+
+                    self._logger.info(
+                        "TCP_DETAIL: read_hdr=%.2f read_body=%.2f build_pb=%.2f "
+                        "serialize=%.2f queue_put=%.2f await_inf=%.2f send=%.2f "
+                        "total=%.2fms body=%dB",
+                        (_t1-_t0)*1000, (_t2-_t1)*1000, (_t3-_t2)*1000,
+                        (_t4-_t3)*1000, (_t5-_t4)*1000, (_t6-_t5)*1000,
+                        (_t7-_t6)*1000, (_t7-_t0)*1000, body_size,
+                    )
+
+            except (ConnectionError, asyncio.CancelledError):
+                self._logger.info("TCP client %s disconnected", addr)
+            except Exception as e:
+                self._logger.exception("TCP client error: %s", e)
+            finally:
+                writer.close()
+
+        try:
+            self._tcp_server = await asyncio.start_server(
+                _handle_client, "0.0.0.0", self._tcp_port
+            )
+            self._logger.info("TCP server listening on port %d", self._tcp_port)
+        except Exception as e:
+            self._logger.error("Failed to start TCP server: %s", e)
+
     async def _init_resp_queue_loop(self):
         self._logger.debug("Starting response queue loop")
         while True:
@@ -51,7 +194,7 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
 
                 try:
                     raw_data, client_idx = await self._loop.run_in_executor(
-                        None, self._resp_queue.get, True, 0.5  # block=True, timeout=0.5
+                        None, self._resp_queue.get, True, 0.01  # block=True, timeout=10ms
                     )
                 except queue.Empty:
                     continue
@@ -61,8 +204,6 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
                         "Received shutdown sentinel, stopping response queue loop"
                     )
                     break
-
-                self._logger.debug("Received response for client %d", client_idx)
 
                 with self._resp_lock:
                     if client_idx in self._resp_futures:
@@ -88,6 +229,8 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
 
     async def Validate(self, request, context):
         import time as _time
+        _do_prof = os.environ.get("SPECEDGE_PROFILE", "0") == "1"
+        _grpc_t0 = _time.perf_counter()
         self._logger.info("Received request: %s", request.client_idx)
         fut = asyncio.Future()
 
@@ -97,7 +240,14 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         if self._additional_latency_ms > 0:
             await asyncio.sleep(self._additional_latency_ms / 1000)  # send delay
 
-        self._recv_queue.put(request.SerializeToString())
+        if _do_prof:
+            _ser_t = _time.perf_counter()
+        serialized = request.SerializeToString()
+        if _do_prof:
+            _ser_ms = (_time.perf_counter() - _ser_t) * 1000
+            req_size_kb = len(serialized) / 1024
+
+        self._recv_queue.put(serialized)
         resp_data = await asyncio.wait_for(fut, timeout=5.0)
 
         if self._additional_latency_ms > 0:
@@ -110,6 +260,13 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         gap_accepted = resp_data[3] if len(resp_data) > 3 else 0
         gap_total = resp_data[4] if len(resp_data) > 4 else 0
         gap_corrected = resp_data[5] if len(resp_data) > 5 else b""
+
+        if _do_prof:
+            _grpc_total = (_time.perf_counter() - _grpc_t0) * 1000
+            self._logger.info(
+                "GRPC: client=%d serialize=%.2fms req_size=%.1fKB total=%.2fms",
+                request.client_idx, _ser_ms, req_size_kb, _grpc_total,
+            )
 
         return specedge_pb2.ValidateResponse(
             selection=selection, prefill=prefill_cnt, server_e2e_ms=server_forward_ms,
@@ -180,6 +337,79 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         self._logger.info("Cleanup complete")
 
 
+_PROFILE = os.environ.get("SPECEDGE_PROFILE", "0") == "1"
+_SKIP_MASK = os.environ.get("SPECEDGE_SKIP_MASK", "0") == "1"
+_BITMASK = os.environ.get("SPECEDGE_BITMASK", "0") == "1"
+
+
+def _reconstruct_attention_mask(
+    cache_seq_indices: torch.Tensor,
+    parent_indices: torch.Tensor,
+    n_beams: int,
+    n_budget: int,
+    max_len: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Reconstruct tree attention mask on GPU.
+
+    mask[child] = mask[parent] with child's own position set to 1.
+    Single .tolist() call to avoid per-element GPU sync, then GPU ops only.
+    """
+    n_cands = min(n_budget, n_beams - 1)
+    mask = torch.zeros((n_beams, max_len), dtype=dtype, device=device)
+
+    css_list = cache_seq_indices[:n_beams].tolist()
+    root_pos = css_list[0]
+    mask[0, : root_pos + 1] = 1.0
+
+    if n_cands > 0:
+        pars_list = parent_indices[:n_cands].tolist()
+
+        # Map absolute tree index → beam index
+        offset = css_list[0]
+        parent_beam = []
+        for i in range(n_cands):
+            bi = pars_list[i] - offset
+            parent_beam.append(bi if 0 <= bi < n_beams else -1)
+
+        # Topological order: process beams whose parents are already done.
+        # Since tree is a DAG with parent < child in tree order,
+        # but beams may be reordered, we need iterative resolution.
+        done = [True] + [False] * n_cands  # beam 0 (root) is done
+        remaining = list(range(n_cands))
+        max_iter = n_cands + 1
+        for _ in range(max_iter):
+            if not remaining:
+                break
+            progress = False
+            next_remaining = []
+            for i in remaining:
+                pbi = parent_beam[i]
+                if pbi < 0:
+                    # Parent in prefix
+                    mask[i + 1, : min(pars_list[i] + 1, max_len)] = 1.0
+                    mask[i + 1, css_list[i + 1]] = 1.0
+                    done[i + 1] = True
+                    progress = True
+                elif done[pbi]:
+                    mask[i + 1] = mask[pbi]
+                    mask[i + 1, css_list[i + 1]] = 1.0
+                    done[i + 1] = True
+                    progress = True
+                else:
+                    next_remaining.append(i)
+            remaining = next_remaining
+            if not progress:
+                # Cycle or unresolvable — fall back to prefix causal for remaining
+                for i in remaining:
+                    mask[i + 1, : css_list[i + 1] + 1] = 1.0
+                    done[i + 1] = True
+                break
+
+    return mask.unsqueeze(0)
+
+
 class InferenceController:
     def __init__(
         self,
@@ -189,6 +419,12 @@ class InferenceController:
     ) -> None:
         self._logger = log.get_logger()
         self._result_logger = log.get_result_logger()
+        self._profile = _PROFILE
+        self._skip_mask = _SKIP_MASK
+        if self._profile:
+            self._logger.info("Server profiling ENABLED")
+        if self._skip_mask:
+            self._logger.info("Server mask reconstruction ENABLED (client skips sending mask)")
 
         self._dtype = config.dtype
         self._device = config.device
@@ -455,6 +691,11 @@ class InferenceController:
 
     @torch.inference_mode()
     def _inference(self, batch: list[specedge_pb2.ValidateRequest]):
+        import time as _time
+        _do_prof = self._profile
+        _prof = {}
+        _t0 = _time.perf_counter()
+
         prefill_indices: list[tuple[int, int]] = []
         self._engine._past_key_values.clear()
 
@@ -467,6 +708,7 @@ class InferenceController:
         self._attention_mask.zero_()
         actual_n_beams_per_batch = [0] * self._batch_size
 
+        _td = _time.perf_counter()
         for batch_idx, req in enumerate(batch):
             client_idx = req.client_idx
             self._client_indices[batch_idx] = client_idx
@@ -492,13 +734,78 @@ class InferenceController:
                 position_ids[0].item(), req.prefill,
                 len(req.gap_token_ids) if has_gap else 0,
             )
-            attention_mask = util.decode(
-                req.attention_mask, self._device, self._dtype, (1, -1, self._max_len)
-            )
-
             actual_n_beams = input_ids.size(0)
             actual_budget = parent_indices.size(0)
             actual_n_beams_per_batch[batch_idx] = actual_n_beams
+
+            has_mask = req.attention_mask and len(req.attention_mask) > 0
+            if has_mask:
+                # Check if bitmask (much smaller than float16 mask)
+                expected_float_size = actual_n_beams * self._max_len * 2  # fp16 = 2 bytes
+                if _BITMASK and len(req.attention_mask) < expected_float_size:
+                    # Unpack bitmask on GPU: bytes → uint8 tensor → bit extraction
+                    packed = torch.frombuffer(bytearray(req.attention_mask), dtype=torch.uint8).to(self._device)
+                    # Unpack each byte into 8 bits using shifts
+                    bits = ((packed.unsqueeze(-1) >> torch.arange(7, -1, -1, device=self._device)) & 1)
+                    bits = bits.reshape(-1)
+                    total_elems = actual_n_beams * self._max_len
+                    attention_mask = bits[:total_elems].to(self._dtype).reshape(1, actual_n_beams, self._max_len)
+                else:
+                    attention_mask = util.decode(
+                        req.attention_mask, self._device, self._dtype, (1, -1, self._max_len)
+                    )
+                # Debug: verify reconstruction matches original
+                if _do_prof and not req.prefill:
+                    recon_mask = _reconstruct_attention_mask(
+                        cache_seq_indices=cache_seq_indices,
+                        parent_indices=parent_indices,
+                        n_beams=actual_n_beams,
+                        n_budget=actual_budget,
+                        max_len=self._max_len,
+                        dtype=self._dtype,
+                        device=self._device,
+                    )
+                    diff = (attention_mask - recon_mask).abs().sum().item()
+                    if diff > 0:
+                        mismatch = (attention_mask != recon_mask).nonzero(as_tuple=False)
+                        first = mismatch[0] if mismatch.numel() > 0 else "none"
+                        # Per-beam diff to find which beams are wrong
+                        beam_diffs = (attention_mask[0] - recon_mask[0]).abs().sum(dim=-1)
+                        bad_beams = (beam_diffs > 0).nonzero(as_tuple=True)[0][:5]
+                        # For first bad beam: show where original has 1 but recon has 0
+                        if bad_beams.numel() > 0:
+                            bi = bad_beams[0].item()
+                            orig_ones = attention_mask[0, bi].nonzero(as_tuple=True)[0]
+                            recon_ones = recon_mask[0, bi].nonzero(as_tuple=True)[0]
+                            # Positions in original but not recon
+                            missing = orig_ones[~torch.isin(orig_ones, recon_ones)]
+                            extra = recon_ones[~torch.isin(recon_ones, orig_ones)]
+                            self._logger.warning(
+                                "MASK_MISMATCH: diff=%.0f beam=%d missing=%s extra=%s "
+                                "css[beam]=%d parent=%d n_beams=%d",
+                                diff, bi, missing[:10].tolist(), extra[:10].tolist(),
+                                cache_seq_indices[bi].item() if bi < actual_n_beams else -1,
+                                parent_indices[bi-1].item() if bi > 0 and bi-1 < actual_budget else -1,
+                                actual_n_beams,
+                            )
+                        else:
+                            self._logger.warning("MASK_MISMATCH: diff=%.0f", diff)
+            elif req.prefill:
+                # Prefill: use predefined causal mask (cache_prefill uses cached KV directly)
+                attention_mask = self._predefined_attention_mask[
+                    0, :, :actual_n_beams, :self._max_len
+                ]  # (1, n_beams, max_len) — match util.decode shape
+            else:
+                # Reconstruct tree attention mask from parent_indices + cache_seq_indices
+                attention_mask = _reconstruct_attention_mask(
+                    cache_seq_indices=cache_seq_indices,
+                    parent_indices=parent_indices,
+                    n_beams=actual_n_beams,
+                    n_budget=actual_budget,
+                    max_len=self._max_len,
+                    dtype=self._dtype,
+                    device=self._device,
+                )
 
             # Copy into pre-allocated buffers (pad remainder stays zero/safe)
             self._input_ids[batch_idx, :actual_n_beams].copy_(input_ids)
@@ -507,6 +814,11 @@ class InferenceController:
             self._cache_seq_indices[batch_idx, :actual_n_beams].copy_(cache_seq_indices)
             self._attention_mask[batch_idx, :, :actual_n_beams, :].copy_(attention_mask)
 
+        if _do_prof:
+            _prof['decode_buf'] = (_time.perf_counter() - _td) * 1000
+            _tkv = _time.perf_counter()
+
+        for batch_idx, req in enumerate(batch):
             if not req.prefill:
                 self._engine._past_key_values.k_cache[:, batch_idx, ...].copy_(
                     self.k_cache[:, req.client_idx, ...]
@@ -514,6 +826,11 @@ class InferenceController:
                 self._engine._past_key_values.v_cache[:, batch_idx, ...].copy_(
                     self.v_cache[:, req.client_idx, ...]
                 )
+
+        if _do_prof:
+            torch.cuda.synchronize(self._device)
+            _prof['kv_load'] = (_time.perf_counter() - _tkv) * 1000
+        _t1 = _time.perf_counter()
 
         for batch_idx, req_idx in prefill_indices:
             if config.cache_prefill:
@@ -680,6 +997,11 @@ class InferenceController:
                 kv_offset, kv_end,
             )
 
+        if _do_prof:
+            torch.cuda.synchronize(self._device)
+            _prof['gap_verify'] = (_time.perf_counter() - _t1) * 1000 if len(gap_verify_results) > 0 else 0.0
+        _t2 = _time.perf_counter()
+
         # For gap-only batches: skip tree forward entirely, save gap KV directly.
         # For normal batches: run tree forward as usual.
         gap_only = len(gap_verify_results) > 0 and all(
@@ -728,6 +1050,10 @@ class InferenceController:
                     attention_mask=self._attention_mask[:, :, :max_actual, :],
                 )
             forward_elapsed = forward_t.elapsed
+            if _do_prof:
+                _prof['tree_forward'] = forward_elapsed
+                torch.cuda.synchronize(self._device)
+            _t3 = _time.perf_counter()
 
             if max_actual < self._max_n_beams:
                 pad_logits = torch.zeros(
@@ -737,6 +1063,12 @@ class InferenceController:
                 logits = torch.cat([logits, pad_logits], dim=1)
 
             selection = util.sampler_from_logits(logits, temperature=self._temperature)
+
+            if _do_prof:
+                torch.cuda.synchronize(self._device)
+                _prof['sampler'] = (_time.perf_counter() - _t3) * 1000
+            _t4 = _time.perf_counter()
+
             for batch_idx, client_idx in enumerate(self._client_indices):
                 if client_idx == -1:
                     continue
@@ -748,7 +1080,20 @@ class InferenceController:
                 )
                 self._resp_queue.put((resp_data, client_idx.item()))
 
+            if _do_prof:
+                _prof['encode_resp'] = (_time.perf_counter() - _t4) * 1000
+            _t5 = _time.perf_counter()
+
             self._reorder_kv_cache(selection=selection)
+
+            if _do_prof:
+                torch.cuda.synchronize(self._device)
+                _prof['reorder_kv_save'] = (_time.perf_counter() - _t5) * 1000
+
+        if _do_prof:
+            _prof['total'] = (_time.perf_counter() - _t0) * 1000
+            prof_str = " | ".join(f"{k}={v:.2f}ms" for k, v in _prof.items())
+            self._logger.info("PROFILE: %s", prof_str)
 
         return forward_elapsed, prefill_indices
 
@@ -765,6 +1110,10 @@ class InferenceController:
                 raise ValueError(f"Unknown batch type: {self._batch_type}")
 
     def _reorder_kv_cache(self, selection: torch.Tensor):
+        import time as _time
+        _do_prof = self._profile
+        _rt0 = _time.perf_counter()
+
         offset = self._cache_seq_indices[:, 0][None, :].T
 
         target_choices_list = []
@@ -808,6 +1157,12 @@ class InferenceController:
             last_accepted_val == 0, 0, last_accepted_indices + 1
         )
 
+        if _do_prof:
+            torch.cuda.synchronize(self._device)
+            _rt1 = _time.perf_counter()
+            _reorder_compute = (_rt1 - _rt0) * 1000
+            _gather_total = 0.0
+            _kv_save_total = 0.0
         for batch_idx, client_idx in enumerate(self._client_indices):
             if client_idx == -1:
                 continue
@@ -817,12 +1172,29 @@ class InferenceController:
             b_dest_indices = torch.arange(
                 b_src_indices.size(-1), dtype=torch.long, device=self._device
             )
+
+            if _do_prof:
+                _tg = _time.perf_counter()
             self._engine.gather(batch_idx, b_src_indices, b_dest_indices)
+            if _do_prof:
+                torch.cuda.synchronize(self._device)
+                _gather_total += (_time.perf_counter() - _tg) * 1000
+                _ts = _time.perf_counter()
+
             self.k_cache[:, client_idx, ...].copy_(
                 self._engine._past_key_values.k_cache[:, batch_idx, ...]
             )
             self.v_cache[:, client_idx, ...].copy_(
                 self._engine._past_key_values.v_cache[:, batch_idx, ...]
+            )
+            if _do_prof:
+                torch.cuda.synchronize(self._device)
+                _kv_save_total += (_time.perf_counter() - _ts) * 1000
+
+        if _do_prof:
+            self._logger.info(
+                "REORDER: compute=%.2fms gather=%.2fms kv_save=%.2fms",
+                _reorder_compute, _gather_total, _kv_save_total,
             )
 
 

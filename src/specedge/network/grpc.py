@@ -1,11 +1,19 @@
 import asyncio
+import os
+import time as _time
 from typing import Optional
 
 import grpc.aio
 import torch
 
+import log
 from specedge_grpc import specedge_pb2, specedge_pb2_grpc
 from util import decode, encode
+
+_logger = log.get_logger()
+_PROFILE = os.environ.get("SPECEDGE_PROFILE", "0") == "1"
+_SKIP_MASK = os.environ.get("SPECEDGE_SKIP_MASK", "0") == "1"
+_BITMASK = os.environ.get("SPECEDGE_BITMASK", "0") == "1"
 
 
 class GrpcClientController:
@@ -35,12 +43,27 @@ class GrpcClientController:
         if prefill and prefix is None and gap_token_ids is None:
             raise ValueError("Prefix or gap_token_ids must be provided for prefill requests.")
 
+        if _PROFILE:
+            _t0 = _time.perf_counter()
+
         input_ids_encoded = encode(input_ids)
         position_ids_encoded = encode(position_ids)
         cache_seq_indices_encoded = encode(cache_seq_indices)
-        attention_mask_encoded = encode(attention_mask)
+        if _SKIP_MASK and not prefill:
+            attention_mask_encoded = b""
+        elif _BITMASK and not prefill:
+            # Pack float16 mask (0/1) into bits: 16x compression, lossless
+            import numpy as np
+            mask_bool = attention_mask.flatten().cpu().to(torch.uint8).numpy()
+            attention_mask_encoded = np.packbits(mask_bool, bitorder='big').tobytes()
+        else:
+            attention_mask_encoded = encode(attention_mask)
         parent_indices_encoded = encode(parent_indices)
         gap_encoded = encode(gap_token_ids) if gap_token_ids is not None else b""
+
+        if _PROFILE:
+            _t1 = _time.perf_counter()
+            _encode_ms = (_t1 - _t0) * 1000
 
         request = specedge_pb2.ValidateRequest(
             client_idx=client_idx,
@@ -56,7 +79,16 @@ class GrpcClientController:
             gap_start_position=gap_start_position,
         )
 
+        if _PROFILE:
+            _t2 = _time.perf_counter()
+            _build_ms = (_t2 - _t1) * 1000
+            req_size_kb = request.ByteSize() / 1024
+
         resp = await self._stub.Validate(request)
+
+        if _PROFILE:
+            _t3 = _time.perf_counter()
+            _rpc_ms = (_t3 - _t2) * 1000
 
         gap_corrected = None
         if resp.gap_total > 0 and resp.gap_corrected_id:
@@ -70,6 +102,19 @@ class GrpcClientController:
             selection = torch.zeros(input_ids.size(-1), dtype=torch.long, device=self._device)
         else:
             selection = decode(resp.selection, device=self._device, dtype=torch.long, shape=input_ids.size(-1))
+
+        if _PROFILE:
+            _t4 = _time.perf_counter()
+            _decode_ms = (_t4 - _t3) * 1000
+            _total_ms = (_t4 - _t0) * 1000
+
+            _logger.info(
+                "CLIENT_GRPC: encode=%.2fms build=%.2fms rpc=%.2fms decode=%.2fms "
+                "total=%.2fms req=%.1fKB server_fwd=%.1fms overhead=%.2fms",
+                _encode_ms, _build_ms, _rpc_ms, _decode_ms,
+                _total_ms, req_size_kb, resp.server_e2e_ms,
+                _total_ms - resp.server_e2e_ms,
+            )
 
         return (
             selection,
