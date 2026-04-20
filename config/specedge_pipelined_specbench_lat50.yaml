@@ -37,13 +37,14 @@ client:
   proactive:
     type: included
     max_n_beams: 32
-    max_beam_len: 3
+    max_beam_len: 4
     max_branch_width: 16
     max_budget: 32
     confidence_threshold: -0.3
-    max_depth_reduction: 1
+    max_depth_reduction: 0
     depth_reduction_mode: single
     multi_child_limit: null
+    adaptive: true
   additional_latency_ms: 50
   max_new_tokens: 64
   max_request_num: 256

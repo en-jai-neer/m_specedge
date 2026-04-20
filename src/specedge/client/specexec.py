@@ -1119,6 +1119,7 @@ class SpecExecClient:
                 and root_leaf_idx is not None
                 and root_token_id is not None
                 and proactive_tree_end > proactive_tree_prefix_len
+                and self._pending_speculative is None  # don't overlap with previous
                 and not prefill
             ):
                 # Build speculative request from proactive tree (trim to max_n_beams)
@@ -1184,6 +1185,7 @@ class SpecExecClient:
                         self_ref._spec_callback_result = (sv, sel_bytes)
                     except Exception:
                         self_ref._spec_callback_result = (False, b"")
+                    self_ref._pending_speculative = None  # clear immediately
                 speculative_result.add_done_callback(_spec_done_cb)
 
                 # Check if callback already fired (server processes spec right
