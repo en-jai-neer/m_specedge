@@ -48,21 +48,34 @@ Server speculative match rate: **96%** (171/178 steps)
 3. speculative selection을 local tree에 적용 (acceptance 판정)
 4. server KV는 이미 speculative reorder 완료 → client tree만 sync하면 됨
 
-## 디버깅 상태 (2026-04-20)
+## 핵심 해결: add_done_callback (2026-04-20)
 
-**Blocking issue**: gRPC asyncio에서 speculative response의 Task resolution이 느림.
-- `speculative_result.done()` = False (tree_N await 직후에도)
-- gRPC Python은 executor thread에서 response 수신 → asyncio event loop에 전달하는 데 latency
-- yield(1-10ms)로도 해결 안 됨
+gRPC task의 `done()` polling과 `asyncio.wait(timeout)` 모두 실패.
+**해결**: `speculative_result.add_done_callback(cb)` → callback이 gRPC executor thread에서 직접 호출 → `_spec_callback_result`에 결과 저장 → 다음 step에서 즉시 확인. Zero overhead.
 
-**Potential fixes**:
-1. TCP transport로 speculative 보내기 (asyncio StreamReader로 직접 recv)
-2. `asyncio.wait([speculative_result], timeout=0.01)` 사용
-3. 별도 thread에서 speculative result 수신 → threading.Event로 sync
+Timeout sweep 결과:
+| Timeout | VERIFIED | Throughput | Diff |
+|---|---|---|---|
+| 5ms | 0 | 22.8 t/s | +1.6% |
+| 20ms | 0 | 20.6 t/s | -8.2% |
+| 100ms | 395 | 18.9 t/s | -15.5% |
+| **callback** | **367** | **23.4 t/s** | **+4.4%** |
 
-예상 효과 (speculative skip 작동 시):
-- +25ms: baseline 26.6 → ~30-32 t/s (+13-20%)
-- +50ms: baseline ~20 → ~26-28 t/s (+30-40%)
+## 현재 결과 (SpecBench +25ms)
+
+| | Baseline | Pipelined | Diff |
+|---|---|---|---|
+| throughput | 22.4 t/s | 23.4 t/s | **+4.4%** |
+| accept/step | 3.7 | 3.7 | 0% |
+| spec match | - | 367/495 (74%) | |
+
++4.4%는 서버 KV prefetch 효과만. verify skip 미구현.
+
+## 남은 TODO
+
+verify skip 구현 시 예상 효과:
+- +25ms: baseline 22.4 → ~26-28 t/s (+15-25%)
+- +50ms: baseline ~17 → ~22-24 t/s (+30-40%)
 
 ## 환경변수
 
