@@ -24,29 +24,38 @@ Proactive가 tree를 빌드하는 동안, 중간 결과를 서버에 미리 보�
 
 ## 결과
 
-| Latency | Baseline | Pipelined | Issue |
-|---|---|---|---|
-| 0ms | 42.6 t/s | 43.0 t/s | OK (speculative skipped) |
-| +25ms | 26.6 t/s | 21.2 t/s | -20% (server delay) |
+| Latency | Baseline | Pipelined | Diff | Notes |
+|---|---|---|---|---|
+| 0ms | 42.6 t/s | 43.0 t/s | +0.9% | speculative skipped (latency guard) |
+| +25ms | 26.6 t/s | 27.3 t/s | **+2.5%** | response ordering fixed, non-blocking |
+| +25ms (old: server delay) | 26.6 t/s | 21.2 t/s | -20% | speculative delayed normal response |
 
-## 문제 분석
+Server speculative match rate: **96%** (171/178 steps)
 
-서버에서 speculative forward가 normal request 응답을 delay:
+## 디버깅 히스토리
 
-```
-현재 서버 flow:
-  recv tree_N → forward_N → reorder → [speculative check → speculative forward(5ms)] → send resp_N
-                                       ↑ 이게 resp_N 전에 실행되어서 delay
+1. **서버 delay (-20%)**: speculative forward가 normal response 전에 실행 → 수정: response 먼저 보냄
+2. **Await blocking (-30%)**: speculative result를 await하면 100ms 추가 대기 → 수정: non-blocking check
+3. **+2.5% 개선**: speculative forward가 서버 KV를 미리 업데이트 → 자연 이득 (작음)
 
-필요한 flow:
-  recv tree_N → forward_N → reorder → send resp_N → [speculative forward(5ms)] → send resp_spec
-```
+## 남은 TODO
 
-## TODO
+**핵심**: speculative verified 결과를 클라이언트가 소비하여 **다음 step의 server verify를 skip**. 이게 실제 RTT 절약.
 
-1. **서버 response ordering 수정**: normal response 먼저, speculative는 나중에
-2. **클라이언트 결과 활용**: speculative verified 시 다음 step server verify skip
-3. +50ms latency 테스트
+구현 방안:
+1. `_pending_speculative`에 speculative result 저장
+2. 다음 `_validate_tree` 시작 시: pending result가 있고 proactive match이면 server call skip
+3. speculative selection을 local tree에 적용 (acceptance 판정)
+4. server KV는 이미 speculative reorder 완료 → client tree만 sync하면 됨
+
+예상 효과 (speculative result 소비 시):
+- +25ms: baseline 26.6 → ~30-32 t/s (+13-20%)
+- +50ms: baseline ~20 → ~26-28 t/s (+30-40%)
+
+## 환경변수
+
+- `SPECEDGE_PIPELINED=1`: speculative request 활성화
+- `additional_latency_ms > 0`: 0ms에서 speculative skip (latency guard)
 
 ## 환경변수
 

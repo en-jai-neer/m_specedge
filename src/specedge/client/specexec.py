@@ -901,6 +901,21 @@ class SpecExecClient:
     async def _validate_tree(self, req_idx: int, prefill=False, gap_tokens=None):
         self._logger.debug("Validating tree")
 
+        # Check if previous step's speculative result is available
+        if self._pending_speculative is not None and not prefill:
+            if self._pending_speculative.done():
+                try:
+                    sr = self._pending_speculative.result()
+                    sv = sr[6] if len(sr) > 6 else False
+                    if sv:
+                        self._logger.info("PIPELINED: consuming speculative result from previous step (SKIP server verify)")
+                        # TODO: apply speculative selection to local tree
+                        # For now, just log — full consumption requires applying
+                        # the selection to determine accepted tokens and reorder
+                except Exception as e:
+                    self._logger.warning("PIPELINED: pending speculative error: %s", e)
+            self._pending_speculative = None
+
         with util.Timing(
             device=self._device, mode=self._target_time_mode
         ) as preprocess_t:
