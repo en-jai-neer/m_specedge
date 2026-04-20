@@ -105,6 +105,7 @@ class SpecExecClient:
             self._proactive_draft = False
             self._last_proactive_depth_reduction = 0
             self._last_actual_proactive_depth = 0
+            self._pending_speculative = None  # pipelined: pending speculative result
 
             # Adaptive proactive sizing (EMA state shared across queries)
             self._adaptive_proactive = config.adaptive_proactive
@@ -1085,44 +1086,51 @@ class SpecExecClient:
             _vt3 = _time.perf_counter()
 
             # Pipelined verification: send proactive tree to server speculatively
+            # Only useful when latency > 0 (otherwise adds overhead without benefit)
             speculative_result = None
             _use_pipelined = os.environ.get("SPECEDGE_PIPELINED", "0") == "1"
+            _has_latency = getattr(config, 'additional_latency_ms', 0) > 0
             if (
                 _use_pipelined
+                and _has_latency
                 and self._proactive_client is not None
                 and root_leaf_idx is not None
                 and root_token_id is not None
                 and proactive_tree_end > proactive_tree_prefix_len
                 and not prefill
             ):
-                # Build speculative request from proactive tree
+                # Build speculative request from proactive tree (trim to max_n_beams)
                 pro_start = proactive_tree_prefix_len
-                pro_end = proactive_tree_end
-                spec_input_ids = self._tree.tokens[pro_start:pro_end].unsqueeze(0)
-                spec_position_ids = self._tree.positions[pro_start:pro_end].unsqueeze(0)
-                spec_cache_seq = torch.arange(pro_start, pro_end, device=self._device)
-                spec_parent_indices = self._tree.parents[pro_start:pro_end]
-                spec_attention_mask = self._tree.amask[..., pro_start:pro_end, :]
+                pro_end = min(proactive_tree_end, pro_start + self._max_n_beams)
+                spec_n = pro_end - pro_start
+                if spec_n <= 0:
+                    speculative_result = None
+                else:
+                    spec_input_ids = self._tree.tokens[pro_start:pro_end].unsqueeze(0)
+                    spec_position_ids = self._tree.positions[pro_start:pro_end].unsqueeze(0)
+                    spec_cache_seq = torch.arange(pro_start, pro_end, device=self._device)
+                    spec_parent_indices = self._tree.parents[pro_start:pro_end]
+                    spec_attention_mask = self._tree.amask[..., pro_start:pro_end, :]
 
-                speculative_result = asyncio.create_task(
-                    self._validator.request(
-                        client_idx=self._client_idx,
-                        req_idx=req_idx,
-                        input_ids=spec_input_ids,
-                        position_ids=spec_position_ids,
-                        cache_seq_indices=spec_cache_seq,
-                        attention_mask=spec_attention_mask,
-                        parent_indices=spec_parent_indices,
-                        speculative=True,
-                        speculative_token_id=root_token_id,
+                    speculative_result = asyncio.create_task(
+                        self._validator.request(
+                            client_idx=self._client_idx,
+                            req_idx=req_idx,
+                            input_ids=spec_input_ids,
+                            position_ids=spec_position_ids,
+                            cache_seq_indices=spec_cache_seq,
+                            attention_mask=spec_attention_mask,
+                            parent_indices=spec_parent_indices,
+                            speculative=True,
+                            speculative_token_id=root_token_id,
+                        )
                     )
-                )
-                await asyncio.sleep(0.00001)  # yield to send speculative request
-                self._logger.info(
-                    "PIPELINED: sent speculative tree (%d tokens, predicted_token=%s)",
-                    pro_end - pro_start,
-                    root_token_id.item() if root_token_id is not None else "?",
-                )
+                    await asyncio.sleep(0.00001)  # yield to send speculative request
+                    self._logger.info(
+                        "PIPELINED: sent speculative tree (%d tokens, predicted_token=%s)",
+                        spec_n,
+                        root_token_id.item() if root_token_id is not None else "?",
+                    )
 
             # Check if server finished during proactive (before awaiting)
             _server_done_early = target_result.done()
@@ -1143,18 +1151,23 @@ class SpecExecClient:
             gap_total_returned = result[4] if len(result) > 4 else 0
             gap_corrected = result[5] if len(result) > 5 else None
 
-            # Await speculative result if sent
+            # Check speculative result (non-blocking — don't wait, just check if done)
             spec_verified = False
             if speculative_result is not None:
-                try:
-                    spec_result = await asyncio.wait_for(speculative_result, timeout=2.0)
-                    spec_verified = spec_result[6] if len(spec_result) > 6 else False
-                    if spec_verified:
-                        self._logger.info("PIPELINED: speculative result VERIFIED")
-                    else:
-                        self._logger.info("PIPELINED: speculative result MISS")
-                except (asyncio.TimeoutError, Exception) as e:
-                    self._logger.warning("PIPELINED: speculative await failed: %s", e)
+                if speculative_result.done():
+                    try:
+                        spec_result = speculative_result.result()
+                        spec_verified = spec_result[6] if len(spec_result) > 6 else False
+                        if spec_verified:
+                            self._logger.info("PIPELINED: speculative VERIFIED (immediate)")
+                        else:
+                            self._logger.info("PIPELINED: speculative MISS (immediate)")
+                    except Exception as e:
+                        self._logger.warning("PIPELINED: speculative error: %s", e)
+                else:
+                    # Not done yet — will be available next step. Store for later.
+                    self._pending_speculative = speculative_result
+                    self._logger.debug("PIPELINED: speculative still pending")
 
             # Update EMAs for adaptive proactive and/or dynamic offload
             if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:

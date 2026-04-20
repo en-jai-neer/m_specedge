@@ -1281,10 +1281,11 @@ class InferenceController:
         client_idx = spec_req.client_idx
         batch_idx = 0  # single client for now
 
-        # Build input tensors
-        n_spec_beams = spec_input_ids.size(0)
-        spec_pos = util.decode(spec_req.position_ids, self._device, torch.long, (-1,))
-        spec_css = util.decode(spec_req.cache_seq_indices, self._device, torch.long, (-1,))
+        # Build input tensors (trim to max_n_beams if too large)
+        n_spec_beams = min(spec_input_ids.size(0), self._max_n_beams)
+        spec_input_ids = spec_input_ids[:n_spec_beams]
+        spec_pos = util.decode(spec_req.position_ids, self._device, torch.long, (-1,))[:n_spec_beams]
+        spec_css = util.decode(spec_req.cache_seq_indices, self._device, torch.long, (-1,))[:n_spec_beams]
         spec_parent = util.decode(spec_req.parent_indices, self._device, torch.long, (-1,))
 
         # Attention mask
