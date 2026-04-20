@@ -241,9 +241,9 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         # this is a pipeline-dependent request. Check if previous bonus matches.
         # If not → skip processing entirely (return empty result, preserve server KV).
         _pipeline_token = request.speculative_token_id if not request.speculative else b""
-        if _pipeline_token:
+        if _pipeline_token and len(_pipeline_token) >= 8:
             import numpy as np
-            _expected_bonus = int(np.frombuffer(_pipeline_token, dtype=np.int64)[0])
+            _expected_bonus = int(np.frombuffer(_pipeline_token[:8], dtype=np.int64)[0])
             _last = getattr(self, '_last_bonus_token', {}).get(request.client_idx, None)
             if _last is not None and _expected_bonus != _last:
                 self._logger.info(
