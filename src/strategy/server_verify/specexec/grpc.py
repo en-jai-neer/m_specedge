@@ -1367,9 +1367,8 @@ class InferenceController:
         )
 
         # Return: (verified, selection_bytes, n_accepted)
-        import struct
-        result_bytes = util.encode(spec_selection[0, :n_spec_beams]) + struct.pack("!i", n_accepted)
-        return True, result_bytes
+        # Return selection bytes only (no n_accepted appended — caused decode error)
+        return True, util.encode(spec_selection[0, :n_spec_beams])
 
 
 def _init_inference(

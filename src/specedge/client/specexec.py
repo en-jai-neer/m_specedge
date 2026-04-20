@@ -364,21 +364,22 @@ class SpecExecClient:
                     + (1 - self._ema_alpha) * SpecExecClient._shared_ema_edge_fwd_cost
                 )
 
-        # Pipelined: yield event loop to receive speculative response, then check
+        # Pipelined: use asyncio.wait() to properly resolve speculative task
         _skip_verify = False
         if self._pending_speculative is not None and not prefill and not returning_from_edge:
-            # Need to yield enough for gRPC to process the response.
-            # At +25ms latency, speculative response arrives ~5ms after tree_N response.
-            # Draft takes ~20ms after tree_N postprocess. So by now speculative should be here.
-            for _ in range(10):
-                await asyncio.sleep(0.001)
-                if self._pending_speculative.done():
-                    break
+            try:
+                done_set, _ = await asyncio.wait(
+                    [self._pending_speculative], timeout=0.05
+                )
+            except Exception:
+                done_set = set()
+        else:
+            done_set = set()
         if (
             self._pending_speculative is not None
             and not prefill
             and not returning_from_edge
-            and self._pending_speculative.done()
+            and self._pending_speculative in done_set
         ):
             try:
                 sr = self._pending_speculative.result()
@@ -1208,21 +1209,22 @@ class SpecExecClient:
             gap_total_returned = result[4] if len(result) > 4 else 0
             gap_corrected = result[5] if len(result) > 5 else None
 
-            # After tree_N await, event loop has been running — check if speculative is done
+            # After tree_N await — directly await speculative result
+            # Server processes speculative right after tree_N, so response
+            # arrives within ~5ms of tree_N response at similar latency.
             spec_verified = False
             if speculative_result is not None:
-                # Yield briefly to let gRPC executor deliver the response
-                await asyncio.sleep(0.005)
-                if speculative_result.done():
-                    try:
-                        sr = speculative_result.result()
-                        spec_verified = sr[6] if len(sr) > 6 else False
-                        self._logger.info("PIPELINED: spec %s after tree_N await", "VERIFIED" if spec_verified else "MISS")
-                    except Exception as e:
-                        self._logger.warning("PIPELINED: spec error: %s", e)
-                else:
-                    self._pending_speculative = speculative_result
-                    self._logger.debug("PIPELINED: spec still pending after tree_N await")
+                try:
+                    sr = await asyncio.wait_for(speculative_result, timeout=0.01)
+                    spec_verified = sr[6] if len(sr) > 6 else False
+                    self._logger.info(
+                        "PIPELINED: spec %s in validate_tree",
+                        "VERIFIED" if spec_verified else "MISS",
+                    )
+                except asyncio.TimeoutError:
+                    self._logger.debug("PIPELINED: spec timeout (200ms)")
+                except Exception as e:
+                    self._logger.warning("PIPELINED: spec error: %s", e)
 
             # Update EMAs for adaptive proactive and/or dynamic offload
             if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:
