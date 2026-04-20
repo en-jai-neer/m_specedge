@@ -106,6 +106,7 @@ class SpecExecClient:
             self._last_proactive_depth_reduction = 0
             self._last_actual_proactive_depth = 0
             self._pending_speculative = None  # pipelined: pending speculative result
+            self._spec_callback_result = None  # pipelined: callback stores verified flag
 
             # Adaptive proactive sizing (EMA state shared across queries)
             self._adaptive_proactive = config.adaptive_proactive
@@ -334,35 +335,17 @@ class SpecExecClient:
             if self._gap_token_ids:
                 self._gap_token_ids = []
 
-        # Pipelined: resolve pending speculative BEFORE draft
-        # (draft blocks event loop, so must check before)
-        _skip_verify = False
-        if self._pending_speculative is not None and not prefill and not returning_from_edge:
-            try:
-                done_set, _ = await asyncio.wait(
-                    [self._pending_speculative], timeout=0.1
-                )
-            except Exception:
-                done_set = set()
-        else:
-            done_set = set()
-        if (
-            self._pending_speculative is not None
-            and not prefill
-            and not returning_from_edge
-            and self._pending_speculative in done_set
-        ):
-            try:
-                sr = self._pending_speculative.result()
-                sv = sr[6] if len(sr) > 6 else False
-                if sv:
-                    _skip_verify = True
-                    self._logger.info("PIPELINED: SKIP server verify!")
-                else:
-                    self._logger.info("PIPELINED: speculative MISS")
-            except Exception as e:
-                self._logger.warning("PIPELINED: pending error: %s", e)
+        # Pipelined: check if speculative result arrived via callback
+        if self._spec_callback_result is not None and not prefill and not returning_from_edge:
+            sv = self._spec_callback_result
+            self._spec_callback_result = None
             self._pending_speculative = None
+            if sv:
+                self._logger.info("PIPELINED: speculative VERIFIED (via callback)")
+            else:
+                self._logger.info("PIPELINED: speculative MISS (via callback)")
+        elif self._pending_speculative is not None:
+            self._pending_speculative = None  # discard stale
 
         # Grow tree (skip when returning — gap tokens are the "draft")
         if not returning_from_edge:
@@ -394,31 +377,9 @@ class SpecExecClient:
                 )
 
         with util.Timing(device=self._device, mode="sync") as target_t:
-            if _skip_verify:
-                # Server already verified proactive tree — use cached result
-                # The server KV is already reordered for speculative acceptance.
-                # Client just needs to advance prefix by n_spec_accepted.
-                # Use proactive match logic: restore proactive tree, advance prefix.
-                fresh_token_ids = torch.tensor([], dtype=torch.long, device=self._device)
-                target_stats = {
-                    "preprocess_t": 0.0, "wait_t": 0.0, "postprocess_t": 0.0,
-                    "num_accepted_tokens": 0,
-                    "prefill": 0,
-                    "previous_proactive": self._previous_proactive_draft,
-                    "proactive": True,
-                    "proactive_depth_reduction": 0,
-                    "proactive_actual_depth": 0,
-                    "proactive_time_budget": SpecExecClient._shared_proactive_time_budget,
-                    "ema_server_rtt": SpecExecClient._shared_ema_server_rtt if self._adaptive_proactive else None,
-                    "server_e2e_ms": 0.0,
-                    "proactive_draft": 0.0,
-                    "pipelined_skip": True,
-                }
-                self._proactive_draft = True
-            else:
-                fresh_token_ids, target_stats = await self._validate_tree(
-                    req_idx, prefill, gap_tokens=gap_tokens
-                )
+            fresh_token_ids, target_stats = await self._validate_tree(
+                req_idx, prefill, gap_tokens=gap_tokens
+            )
 
         # Handle gap divergence: rollback prefix to accepted point
         if returning_from_edge and target_stats.get("gap_total", 0) > 0:
@@ -1202,11 +1163,18 @@ class SpecExecClient:
             gap_total_returned = result[4] if len(result) > 4 else 0
             gap_corrected = result[5] if len(result) > 5 else None
 
-            # Store speculative task — check it at the START of next _cycle
-            # via _pending_speculative (asyncio.wait in _cycle checks it properly).
+            # Register callback on speculative task — fires when gRPC resolves
             spec_verified = False
             if speculative_result is not None:
                 self._pending_speculative = speculative_result
+                def _spec_done_cb(task, self_ref=self):
+                    try:
+                        sr = task.result()
+                        sv = sr[6] if len(sr) > 6 else False
+                        self_ref._spec_callback_result = sv
+                    except Exception:
+                        self_ref._spec_callback_result = False
+                speculative_result.add_done_callback(_spec_done_cb)
 
             # Update EMAs for adaptive proactive and/or dynamic offload
             if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:
