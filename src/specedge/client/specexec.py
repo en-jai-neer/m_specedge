@@ -1208,11 +1208,21 @@ class SpecExecClient:
             gap_total_returned = result[4] if len(result) > 4 else 0
             gap_corrected = result[5] if len(result) > 5 else None
 
-            # Store speculative result for next step's consumption
+            # After tree_N await, event loop has been running — check if speculative is done
             spec_verified = False
             if speculative_result is not None:
-                self._pending_speculative = speculative_result
-                self._logger.debug("PIPELINED: speculative stored for next step")
+                # Yield briefly to let gRPC executor deliver the response
+                await asyncio.sleep(0.005)
+                if speculative_result.done():
+                    try:
+                        sr = speculative_result.result()
+                        spec_verified = sr[6] if len(sr) > 6 else False
+                        self._logger.info("PIPELINED: spec %s after tree_N await", "VERIFIED" if spec_verified else "MISS")
+                    except Exception as e:
+                        self._logger.warning("PIPELINED: spec error: %s", e)
+                else:
+                    self._pending_speculative = speculative_result
+                    self._logger.debug("PIPELINED: spec still pending after tree_N await")
 
             # Update EMAs for adaptive proactive and/or dynamic offload
             if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:
