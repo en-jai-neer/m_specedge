@@ -25,7 +25,7 @@ client:
   dtype: fp16
   quantize: "none"
   reasoning: False
-  sample_req_cnt: 8
+  sample_req_cnt: 32
   req_offset: 0
   max_n_beams: 32
   max_beam_len: 4

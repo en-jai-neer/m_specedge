@@ -94,6 +94,7 @@ class SpecExecProactiveDraft:
                     torch.tensor([first_node_idx], device=self._device),
                     self._tree.positions[first_node_idx].unsqueeze(0),
                     self._tree.logprobs[first_node_idx].unsqueeze(0),
+                    min_children=self._max_branch_width,  # ensure wide first depth
                 )
             )
 
@@ -630,6 +631,7 @@ class SpecExecProactiveDraft:
         beam_indices: torch.Tensor,
         beam_positions: torch.Tensor,
         beam_scores: torch.Tensor,
+        min_children: int = 0,
     ):
         DECAY_FACTOR = np.log(0.95)
 
@@ -660,11 +662,19 @@ class SpecExecProactiveDraft:
             or joint_probs.size(-1) + (self._tree.end - self._tree.prefix_len)
             > self._max_len
         ):
+            # Keep at least min_children from the new beams
+            effective_budget = max(self._max_budget, min_children)
             min_joint_prob = joint_probs.topk(
-                k=self._max_budget, sorted=False, dim=-1
+                k=min(effective_budget, joint_probs.size(-1)), sorted=False, dim=-1
             ).values.min()
 
             flat_best_mask = torch.where(flat_sorted_logprobs >= min_joint_prob)[0]
+            # Guarantee min_children even if below threshold
+            if flat_best_mask.size(0) < min_children and min_children > 0:
+                flat_best_mask = torch.arange(
+                    min(min_children, flat_sorted_logprobs.size(0)),
+                    device=logits.device,
+                )
             flat_best_probs = flat_sorted_logprobs[flat_best_mask]
             flat_best_indices = flat_sorted_indices[flat_best_mask]
             best_children_token_ids = flat_incoming_ids[flat_best_indices]
