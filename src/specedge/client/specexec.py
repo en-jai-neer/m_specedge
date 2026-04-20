@@ -1426,12 +1426,65 @@ class SpecExecClient:
 
                 # Pipelined: if speculative was verified, server has already
                 # forward'd the proactive tree and we have its selection.
+                # Use it to determine additional accepted tokens from proactive tree.
+                self._logger.info(
+                    "PIPELINED CHECK: spec_verified=%s sel_len=%d prefix=%d end=%d",
+                    self._pipelined_spec_verified, len(self._pipelined_spec_selection),
+                    self._tree.prefix_len, self._tree.end,
+                )
                 if self._pipelined_spec_verified and self._pipelined_spec_selection:
-                    self._logger.info(
-                        "PIPELINED: proactive match + speculative verified! "
-                        "Server already verified proactive tree. sel_bytes=%d",
-                        len(self._pipelined_spec_selection),
-                    )
+                    try:
+                        spec_sel = util.decode(
+                            self._pipelined_spec_selection, self._device,
+                            torch.long, (-1,)
+                        )
+                        # Apply speculative selection to proactive tree:
+                        # Find accepted chain in proactive tree using same logic as server.
+                        # Proactive tree is now at positions [prefix_len..tree.end].
+                        # spec_sel[i] = what 14B model selected at position i.
+                        pro_start_idx = self._tree.prefix_len
+                        pro_candidates = torch.where(
+                            self._tree.status[pro_start_idx:self._tree.end] >= self._tree.PROCESSED
+                        )[0] + pro_start_idx
+
+                        if pro_candidates.numel() > 0:
+                            # Check which proactive candidates match speculative selection
+                            n_spec_accepted = 0
+                            for ci in pro_candidates:
+                                parent_idx = self._tree.parents[ci].item()
+                                # parent's position in spec_sel
+                                parent_spec_pos = parent_idx - (pro_start_idx - 1)
+                                if 0 <= parent_spec_pos < spec_sel.size(0):
+                                    if spec_sel[parent_spec_pos].item() == self._tree.tokens[ci].item():
+                                        n_spec_accepted += 1
+                                        # Mark as accepted: advance prefix
+                                        self._tree.status[ci] = self._tree.PROMPT
+                                    else:
+                                        break  # Chain broken
+                                else:
+                                    break
+
+                            if n_spec_accepted > 0:
+                                # Advance prefix by accepted proactive tokens
+                                old_prefix = self._tree.prefix_len
+                                new_prefix = old_prefix + n_spec_accepted
+                                self._tree.prefix_len = new_prefix
+                                # Add accepted tokens to fresh_token_ids
+                                spec_fresh = self._tree.tokens[old_prefix:new_prefix]
+                                fresh_token_ids = torch.cat(
+                                    [fresh_token_ids, spec_fresh], dim=-1
+                                )
+                                self._logger.info(
+                                    "PIPELINED: consumed %d speculative tokens! "
+                                    "prefix %d→%d",
+                                    n_spec_accepted, old_prefix, new_prefix,
+                                )
+                            else:
+                                self._logger.debug("PIPELINED: spec verified but 0 accepted in proactive tree")
+                    except Exception as e:
+                        self._logger.warning("PIPELINED: spec consumption error: %s", e)
+                    self._pipelined_spec_verified = False
+                    self._pipelined_spec_selection = b""
             else:
                 self._proactive_draft = False
                 self._last_proactive_depth_reduction = 0
