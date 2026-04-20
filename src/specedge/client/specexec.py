@@ -106,7 +106,9 @@ class SpecExecClient:
             self._last_proactive_depth_reduction = 0
             self._last_actual_proactive_depth = 0
             self._pending_speculative = None  # pipelined: pending speculative result
-            self._spec_callback_result = None  # pipelined: callback stores verified flag
+            self._spec_callback_result = None  # pipelined: callback stores (verified, sel_bytes)
+            self._pipelined_spec_verified = False
+            self._pipelined_spec_selection = b""
 
             # Adaptive proactive sizing (EMA state shared across queries)
             self._adaptive_proactive = config.adaptive_proactive
@@ -336,16 +338,20 @@ class SpecExecClient:
                 self._gap_token_ids = []
 
         # Pipelined: check if speculative result arrived via callback
+        _spec_verified_this_step = False
+        _spec_selection_bytes = b""
         if self._spec_callback_result is not None and not prefill and not returning_from_edge:
-            sv = self._spec_callback_result
+            sv, sel_bytes = self._spec_callback_result
             self._spec_callback_result = None
             self._pending_speculative = None
+            _spec_verified_this_step = sv
+            _spec_selection_bytes = sel_bytes
             if sv:
-                self._logger.info("PIPELINED: speculative VERIFIED (via callback)")
+                self._logger.info("PIPELINED: speculative VERIFIED (via callback, %d sel bytes)", len(sel_bytes))
             else:
                 self._logger.info("PIPELINED: speculative MISS (via callback)")
         elif self._pending_speculative is not None:
-            self._pending_speculative = None  # discard stale
+            self._pending_speculative = None
 
         # Grow tree (skip when returning — gap tokens are the "draft")
         if not returning_from_edge:
@@ -375,6 +381,10 @@ class SpecExecClient:
                     self._ema_alpha * edge_fwd
                     + (1 - self._ema_alpha) * SpecExecClient._shared_ema_edge_fwd_cost
                 )
+
+        # Pass pipelined speculative info to _validate_tree via instance vars
+        self._pipelined_spec_verified = _spec_verified_this_step
+        self._pipelined_spec_selection = _spec_selection_bytes
 
         with util.Timing(device=self._device, mode="sync") as target_t:
             fresh_token_ids, target_stats = await self._validate_tree(
@@ -1166,15 +1176,31 @@ class SpecExecClient:
             # Register callback on speculative task — fires when gRPC resolves
             spec_verified = False
             if speculative_result is not None:
-                self._pending_speculative = speculative_result
                 def _spec_done_cb(task, self_ref=self):
                     try:
                         sr = task.result()
                         sv = sr[6] if len(sr) > 6 else False
-                        self_ref._spec_callback_result = sv
+                        sel_bytes = sr[7] if len(sr) > 7 else b""
+                        self_ref._spec_callback_result = (sv, sel_bytes)
                     except Exception:
-                        self_ref._spec_callback_result = False
+                        self_ref._spec_callback_result = (False, b"")
                 speculative_result.add_done_callback(_spec_done_cb)
+
+                # Check if callback already fired (server processes spec right
+                # after tree_N, so response may have arrived during our await)
+                await asyncio.sleep(0.001)  # tiny yield for callback delivery
+                if self._spec_callback_result is not None:
+                    sv, sel_bytes = self._spec_callback_result
+                    self._spec_callback_result = None
+                    spec_verified = sv
+                    if sv:
+                        self._pipelined_spec_verified = True
+                        self._pipelined_spec_selection = sel_bytes
+                        self._logger.info("PIPELINED: spec VERIFIED in same step (%d sel bytes)", len(sel_bytes))
+                    else:
+                        self._logger.info("PIPELINED: spec MISS in same step")
+                else:
+                    self._pending_speculative = speculative_result
 
             # Update EMAs for adaptive proactive and/or dynamic offload
             if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:
@@ -1397,6 +1423,15 @@ class SpecExecClient:
                     _proactive_start,  # type: ignore
                     proactive_tree_end,  # type: ignore
                 )
+
+                # Pipelined: if speculative was verified, server has already
+                # forward'd the proactive tree and we have its selection.
+                if self._pipelined_spec_verified and self._pipelined_spec_selection:
+                    self._logger.info(
+                        "PIPELINED: proactive match + speculative verified! "
+                        "Server already verified proactive tree. sel_bytes=%d",
+                        len(self._pipelined_spec_selection),
+                    )
             else:
                 self._proactive_draft = False
                 self._last_proactive_depth_reduction = 0
