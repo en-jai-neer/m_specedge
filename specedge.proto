@@ -19,6 +19,13 @@ message ValidateRequest {
     optional string prefix = 9;
     bytes gap_token_ids = 10;  // Phase B: token IDs to forward for KV catch-up
     int32 gap_start_position = 11;  // Position of first gap token in sequence
+    bool speculative = 12;          // Request contains pipelined proactive tree
+    bytes speculative_token_id = 13; // Predicted bonus token for proactive match
+    bytes speculative_input_ids = 14;      // Proactive tree input_ids
+    bytes speculative_position_ids = 15;   // Proactive tree position_ids
+    bytes speculative_cache_seq = 16;      // Proactive tree cache_seq_indices
+    bytes speculative_parent_indices = 17; // Proactive tree parent_indices
+    bytes speculative_attention_mask = 18; // Proactive tree attention_mask
 }
 
 message ValidateResponse {
@@ -28,6 +35,8 @@ message ValidateResponse {
     int32 gap_accepted = 4;      // gap tokens accepted (0 = no gap or all rejected)
     int32 gap_total = 5;         // total gap tokens sent
     bytes gap_corrected_id = 6;  // 14B's token at diverge point
+    bool speculative_verified = 7;   // Server verified the speculative tree
+    bytes speculative_selection = 8; // Selection from speculative verification
 }
 
 message SyncRequest { }

@@ -39,6 +39,8 @@ class GrpcClientController:
         prefix: Optional[str] = None,
         gap_token_ids: Optional[torch.Tensor] = None,
         gap_start_position: int = 0,
+        speculative: bool = False,
+        speculative_token_id: Optional[torch.Tensor] = None,
     ):
         if prefill and prefix is None and gap_token_ids is None:
             raise ValueError("Prefix or gap_token_ids must be provided for prefill requests.")
@@ -65,6 +67,7 @@ class GrpcClientController:
             _t1 = _time.perf_counter()
             _encode_ms = (_t1 - _t0) * 1000
 
+        spec_token_encoded = encode(speculative_token_id) if speculative_token_id is not None else b""
         request = specedge_pb2.ValidateRequest(
             client_idx=client_idx,
             req_idx=req_idx,
@@ -77,6 +80,8 @@ class GrpcClientController:
             prefix=prefix,
             gap_token_ids=gap_encoded,
             gap_start_position=gap_start_position,
+            speculative=speculative,
+            speculative_token_id=spec_token_encoded,
         )
 
         if _PROFILE:
@@ -123,4 +128,6 @@ class GrpcClientController:
             resp.gap_accepted,
             resp.gap_total,
             gap_corrected,
+            resp.speculative_verified,
+            resp.speculative_selection,
         )

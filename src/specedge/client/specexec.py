@@ -1084,6 +1084,46 @@ class SpecExecClient:
                 proactive_draft_t = _pro_t.elapsed
             _vt3 = _time.perf_counter()
 
+            # Pipelined verification: send proactive tree to server speculatively
+            speculative_result = None
+            _use_pipelined = os.environ.get("SPECEDGE_PIPELINED", "0") == "1"
+            if (
+                _use_pipelined
+                and self._proactive_client is not None
+                and root_leaf_idx is not None
+                and root_token_id is not None
+                and proactive_tree_end > proactive_tree_prefix_len
+                and not prefill
+            ):
+                # Build speculative request from proactive tree
+                pro_start = proactive_tree_prefix_len
+                pro_end = proactive_tree_end
+                spec_input_ids = self._tree.tokens[pro_start:pro_end].unsqueeze(0)
+                spec_position_ids = self._tree.positions[pro_start:pro_end].unsqueeze(0)
+                spec_cache_seq = torch.arange(pro_start, pro_end, device=self._device)
+                spec_parent_indices = self._tree.parents[pro_start:pro_end]
+                spec_attention_mask = self._tree.amask[..., pro_start:pro_end, :]
+
+                speculative_result = asyncio.create_task(
+                    self._validator.request(
+                        client_idx=self._client_idx,
+                        req_idx=req_idx,
+                        input_ids=spec_input_ids,
+                        position_ids=spec_position_ids,
+                        cache_seq_indices=spec_cache_seq,
+                        attention_mask=spec_attention_mask,
+                        parent_indices=spec_parent_indices,
+                        speculative=True,
+                        speculative_token_id=root_token_id,
+                    )
+                )
+                await asyncio.sleep(0.00001)  # yield to send speculative request
+                self._logger.info(
+                    "PIPELINED: sent speculative tree (%d tokens, predicted_token=%s)",
+                    pro_end - pro_start,
+                    root_token_id.item() if root_token_id is not None else "?",
+                )
+
             # Check if server finished during proactive (before awaiting)
             _server_done_early = target_result.done()
 
@@ -1102,6 +1142,19 @@ class SpecExecClient:
             gap_accepted = result[3] if len(result) > 3 else 0
             gap_total_returned = result[4] if len(result) > 4 else 0
             gap_corrected = result[5] if len(result) > 5 else None
+
+            # Await speculative result if sent
+            spec_verified = False
+            if speculative_result is not None:
+                try:
+                    spec_result = await asyncio.wait_for(speculative_result, timeout=2.0)
+                    spec_verified = spec_result[6] if len(spec_result) > 6 else False
+                    if spec_verified:
+                        self._logger.info("PIPELINED: speculative result VERIFIED")
+                    else:
+                        self._logger.info("PIPELINED: speculative result MISS")
+                except (asyncio.TimeoutError, Exception) as e:
+                    self._logger.warning("PIPELINED: speculative await failed: %s", e)
 
             # Update EMAs for adaptive proactive and/or dynamic offload
             if (self._adaptive_proactive or self._dynamic_offload) and self._proactive_client is not None and not prefill:

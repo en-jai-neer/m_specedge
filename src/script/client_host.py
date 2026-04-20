@@ -153,6 +153,15 @@ def main(config_file: str):
                 "SPECEDGE_QUANTIZE": quantize,
             }
 
+            # Forward optional env vars if set in parent process
+            for passthrough in [
+                "SPECEDGE_PROFILE", "SPECEDGE_USE_TCP", "SPECEDGE_SKIP_MASK",
+                "SPECEDGE_BITMASK", "SPECEDGE_PIPELINED",
+            ]:
+                val = os.environ.get(passthrough)
+                if val:
+                    env_vars[passthrough] = val
+
             cmd = f"cd {SPECEDGE_ROOT} && "
 
             for key, value in env_vars.items():
