@@ -1418,83 +1418,67 @@ class SpecExecClient:
                     kv.v_cache[:, 0, :, ps:pe, :] = saved["v_cache"]
                     self._proactive_client._saved_data = None
 
-                self._reorder_by_sequence_proactive(
-                    best_seq_mask,
-                    _proactive_start,  # type: ignore
-                    proactive_tree_end,  # type: ignore
-                )
-
-                # Pipelined: if speculative was verified, server has already
-                # forward'd the proactive tree and we have its selection.
-                # Use it to determine additional accepted tokens from proactive tree.
-                self._logger.info(
-                    "PIPELINED CHECK: spec_verified=%s sel_len=%d prefix=%d end=%d",
-                    self._pipelined_spec_verified, len(self._pipelined_spec_selection),
-                    self._tree.prefix_len, self._tree.end,
-                )
+                # Pipelined: BEFORE reorder, consume speculative selection.
+                # At this point tree[ps:pe] has proactive data restored.
+                # spec_sel[i] = server's output for beam i (= tree[ps+i]).
+                # Find accepted chain: spec_sel[parent_beam] == child_token.
+                _spec_extra_tokens = 0
                 if self._pipelined_spec_verified and self._pipelined_spec_selection:
                     try:
                         spec_sel = util.decode(
                             self._pipelined_spec_selection, self._device,
                             torch.long, (-1,)
                         )
-                        # Apply speculative selection to proactive tree:
-                        # Find accepted chain in proactive tree using same logic as server.
-                        # Proactive tree is now at positions [prefix_len..tree.end].
-                        # spec_sel[i] = what 14B model selected at position i.
-                        pro_start_idx = self._tree.prefix_len
-                        pro_candidates = torch.where(
-                            self._tree.status[pro_start_idx:self._tree.end] >= self._tree.PROCESSED
-                        )[0] + pro_start_idx
+                        # ps = proactive start in tree. spec beam 0 = tree[ps].
+                        # Candidates are tree[ps+1 : pe] with parents in [ps:pe].
+                        pro_tokens = self._tree.tokens[ps:pe]
+                        pro_parents = self._tree.parents[ps:pe]
+                        n_pro = pe - ps
 
-                        if pro_candidates.numel() > 0:
-                            n_spec_accepted = 0
-                            spec_offset = pro_start_idx
-                            # Debug: log first candidate info
-                            ci0 = pro_candidates[0].item()
-                            p0 = self._tree.parents[ci0].item()
-                            self._logger.info(
-                                "PIPELINED CONSUME: pro_start=%d prefix=%d end=%d "
-                                "first_cand=%d parent=%d spec_offset=%d beam_idx=%d "
-                                "spec_sel_size=%d token=%d spec_sel[beam]=%s",
-                                pro_start_idx, self._tree.prefix_len, self._tree.end,
-                                ci0, p0, spec_offset, p0 - spec_offset,
-                                spec_sel.size(0), self._tree.tokens[ci0].item(),
-                                spec_sel[p0 - spec_offset].item() if 0 <= p0 - spec_offset < spec_sel.size(0) else "OOB",
-                            )
-                            for ci in pro_candidates:
-                                parent_idx = self._tree.parents[ci].item()
-                                parent_beam = parent_idx - spec_offset
-                                if 0 <= parent_beam < spec_sel.size(0):
-                                    if spec_sel[parent_beam].item() == self._tree.tokens[ci].item():
-                                        n_spec_accepted += 1
-                                        self._tree.status[ci] = self._tree.PROMPT
-                                    else:
-                                        break
-                                else:
+                        # Find longest accepted chain starting from beam 0's selection
+                        # Chain: spec_sel[0] → find child with that token → spec_sel[child_beam] → ...
+                        accepted_chain = []
+                        current_beam = 0  # start from proactive root
+
+                        for depth in range(n_pro - 1):
+                            predicted_next = spec_sel[current_beam].item()
+                            # Find child of current_beam whose token matches
+                            found = False
+                            for j in range(1, n_pro):
+                                parent_beam = (pro_parents[j] - ps).item()
+                                if parent_beam == current_beam and pro_tokens[j].item() == predicted_next:
+                                    accepted_chain.append(j)
+                                    current_beam = j
+                                    found = True
                                     break
+                            if not found:
+                                break
 
-                            if n_spec_accepted > 0:
-                                # Advance prefix by accepted proactive tokens
-                                old_prefix = self._tree.prefix_len
-                                new_prefix = old_prefix + n_spec_accepted
-                                self._tree.prefix_len = new_prefix
-                                # Add accepted tokens to fresh_token_ids
-                                spec_fresh = self._tree.tokens[old_prefix:new_prefix]
-                                fresh_token_ids = torch.cat(
-                                    [fresh_token_ids, spec_fresh], dim=-1
-                                )
-                                self._logger.info(
-                                    "PIPELINED: consumed %d speculative tokens! "
-                                    "prefix %d→%d",
-                                    n_spec_accepted, old_prefix, new_prefix,
-                                )
-                            else:
-                                self._logger.debug("PIPELINED: spec verified but 0 accepted in proactive tree")
+                        _spec_extra_tokens = len(accepted_chain)
+                        if _spec_extra_tokens > 0:
+                            # These tokens will be accepted after reorder.
+                            # Add them to fresh_token_ids.
+                            spec_fresh = pro_tokens[torch.tensor(accepted_chain, device=self._device)]
+                            fresh_token_ids = torch.cat([fresh_token_ids, spec_fresh], dim=-1)
+                            self._logger.info(
+                                "PIPELINED: consumed %d speculative tokens! chain=%s",
+                                _spec_extra_tokens, accepted_chain[:5],
+                            )
+                        else:
+                            self._logger.debug(
+                                "PIPELINED: spec verified, 0 chain. sel[0]=%d pro_tokens=%s",
+                                spec_sel[0].item(), pro_tokens[1:6].tolist(),
+                            )
                     except Exception as e:
                         self._logger.warning("PIPELINED: spec consumption error: %s", e)
                     self._pipelined_spec_verified = False
                     self._pipelined_spec_selection = b""
+
+                self._reorder_by_sequence_proactive(
+                    best_seq_mask,
+                    _proactive_start,  # type: ignore
+                    proactive_tree_end,  # type: ignore
+                )
             else:
                 self._proactive_draft = False
                 self._last_proactive_depth_reduction = 0
