@@ -1448,19 +1448,29 @@ class SpecExecClient:
                         )[0] + pro_start_idx
 
                         if pro_candidates.numel() > 0:
-                            # Check which proactive candidates match speculative selection
                             n_spec_accepted = 0
+                            spec_offset = pro_start_idx
+                            # Debug: log first candidate info
+                            ci0 = pro_candidates[0].item()
+                            p0 = self._tree.parents[ci0].item()
+                            self._logger.info(
+                                "PIPELINED CONSUME: pro_start=%d prefix=%d end=%d "
+                                "first_cand=%d parent=%d spec_offset=%d beam_idx=%d "
+                                "spec_sel_size=%d token=%d spec_sel[beam]=%s",
+                                pro_start_idx, self._tree.prefix_len, self._tree.end,
+                                ci0, p0, spec_offset, p0 - spec_offset,
+                                spec_sel.size(0), self._tree.tokens[ci0].item(),
+                                spec_sel[p0 - spec_offset].item() if 0 <= p0 - spec_offset < spec_sel.size(0) else "OOB",
+                            )
                             for ci in pro_candidates:
                                 parent_idx = self._tree.parents[ci].item()
-                                # parent's position in spec_sel
-                                parent_spec_pos = parent_idx - (pro_start_idx - 1)
-                                if 0 <= parent_spec_pos < spec_sel.size(0):
-                                    if spec_sel[parent_spec_pos].item() == self._tree.tokens[ci].item():
+                                parent_beam = parent_idx - spec_offset
+                                if 0 <= parent_beam < spec_sel.size(0):
+                                    if spec_sel[parent_beam].item() == self._tree.tokens[ci].item():
                                         n_spec_accepted += 1
-                                        # Mark as accepted: advance prefix
                                         self._tree.status[ci] = self._tree.PROMPT
                                     else:
-                                        break  # Chain broken
+                                        break
                                 else:
                                     break
 
