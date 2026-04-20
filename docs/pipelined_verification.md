@@ -48,7 +48,19 @@ Server speculative match rate: **96%** (171/178 steps)
 3. speculative selection을 local tree에 적용 (acceptance 판정)
 4. server KV는 이미 speculative reorder 완료 → client tree만 sync하면 됨
 
-예상 효과 (speculative result 소비 시):
+## 디버깅 상태 (2026-04-20)
+
+**Blocking issue**: gRPC asyncio에서 speculative response의 Task resolution이 느림.
+- `speculative_result.done()` = False (tree_N await 직후에도)
+- gRPC Python은 executor thread에서 response 수신 → asyncio event loop에 전달하는 데 latency
+- yield(1-10ms)로도 해결 안 됨
+
+**Potential fixes**:
+1. TCP transport로 speculative 보내기 (asyncio StreamReader로 직접 recv)
+2. `asyncio.wait([speculative_result], timeout=0.01)` 사용
+3. 별도 thread에서 speculative result 수신 → threading.Event로 sync
+
+예상 효과 (speculative skip 작동 시):
 - +25ms: baseline 26.6 → ~30-32 t/s (+13-20%)
 - +50ms: baseline ~20 → ~26-28 t/s (+30-40%)
 
