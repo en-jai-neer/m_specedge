@@ -208,6 +208,11 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
                     break
 
                 with self._resp_lock:
+                    # Check if this is a gate empty response
+                    _is_empty = isinstance(raw_data, tuple) and len(raw_data) > 0 and raw_data[0] == b""
+                    if _is_empty:
+                        self._logger.info("RESP_LOOP: gate empty for client=%s, futures_len=%d",
+                                         client_idx, len(self._resp_futures.get(client_idx, [])))
                     # client_idx can be int (normal) or tuple (client_idx, "spec") for speculative
                     if client_idx in self._resp_futures and self._resp_futures[client_idx]:
                         self._resp_futures[client_idx].popleft().set_result(raw_data)
@@ -261,6 +266,8 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
 
         # Unpack response
         selection = resp_data[0]
+        if selection == b"" or (isinstance(selection, bytes) and len(selection) == 0):
+            self._logger.info("GRPC_HANDLER: empty selection for client=%d", request.client_idx)
         prefill_cnt = resp_data[1]
         server_forward_ms = resp_data[2]
         gap_accepted = resp_data[3] if len(resp_data) > 3 else 0

@@ -2096,10 +2096,11 @@ class SpecExecClient:
             if task_epoch < epoch:
                 continue
 
-            # Gate (empty response from server)
+            # Gate (empty response from server — tree_1 was skipped by server)
             if result[0].numel() == 0:
-                self._logger.info("ASYNC: gate skip")
+                self._logger.info("ASYNC: gate skip, chain break")
                 epoch += 1
+                # Reset tree to confirmed prefix, rebuild pipeline
                 _c = self._prefix_tokens.numel()
                 self._tree.prefix_len = _c
                 self._tree.end = _c
@@ -2107,10 +2108,16 @@ class SpecExecClient:
                 if _c > 0:
                     self._tree.status[_c - 1] = self._tree.CANDIDATE
                 self._tree._init_attention_mask()
-                # Rebuild: fresh tree → send
-                self._grow_tree(prefill=False)
-                task, meta, spec = await _build_send_spec()
-                pending.append((task, meta, spec, epoch))
+                # Rebuild full pipeline
+                if not eos_flag and self._prefix_tokens.numel() < max_total:
+                    self._grow_tree(prefill=False)
+                    task, meta, spec = await _build_send_spec()
+                    pending.append((task, meta, spec, epoch))
+                    if max_pipeline >= 2 and not eos_flag and self._prefix_tokens.numel() < max_total:
+                        task, meta, spec = await _build_send_spec(
+                            gate_token=self._last_predicted_bonus
+                        )
+                        pending.append((task, meta, spec, epoch))
                 continue
 
             # Process result
