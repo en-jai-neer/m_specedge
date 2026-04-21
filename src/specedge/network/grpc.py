@@ -107,6 +107,7 @@ class GrpcClientController:
         if resp.gap_total > 0:
             selection = torch.zeros(input_ids.size(-1), dtype=torch.long, device=self._device)
         elif not resp.selection:
+            _logger.info("GRPC_CLIENT: empty selection detected (gate response)")
             selection = torch.tensor([], dtype=torch.long, device=self._device)
         else:
             selection = decode(resp.selection, device=self._device, dtype=torch.long, shape=input_ids.size(-1))
