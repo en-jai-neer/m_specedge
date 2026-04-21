@@ -2198,8 +2198,7 @@ class SpecExecClient:
                     self._prefix_tokens = self._prefix_tokens[:, :-trim]
                 eos_flag = True
 
-            # Send next trees — use server's reported bonus for gate (100% match)
-            # instead of draft model's predicted bonus (42% match)
+            # Send next trees
             _gate_tok = getattr(self, '_server_reported_bonus', self._last_predicted_bonus)
 
             if not eos_flag and self._prefix_tokens.numel() < max_total:
@@ -2215,10 +2214,12 @@ class SpecExecClient:
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
 
-                # Fill pipeline: adaptive depth (RTT/build - 1) + early exit on result
+                # Fill pipeline:
+                # - Valid chain: no depth limit (keep going until result arrives)
+                # - After break: adaptive depth limit (conservative)
                 _cur_pending = sum(1 for *_, e in pending if e == epoch)
-                _effective_max = min(max_pipeline, _adaptive_depth)
-                while _cur_pending < _effective_max and not eos_flag and self._prefix_tokens.numel() < max_total:
+                _fill_max = max_pipeline if speculation_valid else min(max_pipeline, _adaptive_depth)
+                while _cur_pending < _fill_max and not eos_flag and self._prefix_tokens.numel() < max_total:
                     await asyncio.sleep(0)  # yield to receive gRPC responses
                     if pending and pending[0][0].done():
                         break  # result arrived — go process it
