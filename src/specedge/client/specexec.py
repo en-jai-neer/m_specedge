@@ -2096,20 +2096,11 @@ class SpecExecClient:
             if speculation_valid:
                 # Output fresh only (bonus deferred to next step's actual_fresh)
                 output_tokens = actual_fresh
-                # Pre-built tree is ready → send immediately (zero draft latency!)
-                task, meta, spec = await _build_send_spec(
-                    gate_token=self._last_predicted_bonus
-                )
-                pending.append((task, meta, spec, epoch))
             else:
                 # Output fresh + bonus, rollback, rebuild
                 output_tokens = torch.cat([actual_fresh, bonus_token], dim=0)
                 epoch += 1
                 self._rollback_speculation(spec, actual_fresh, bonus_token)
-                # Rebuild: fresh tree → send
-                self._grow_tree(prefill=False)
-                task, meta, spec = await _build_send_spec()
-                pending.append((task, meta, spec, epoch))
 
             # Output tokens
             self._prefix_tokens = torch.cat(
@@ -2129,6 +2120,20 @@ class SpecExecClient:
                     self._prefix_tokens = self._prefix_tokens[:, :-trim]
                 eos_flag = True
 
+            # Send next tree (only if not done)
+            if not eos_flag and self._prefix_tokens.numel() < max_total:
+                if speculation_valid:
+                    # Pre-built tree ready → send with gate
+                    task, meta, spec = await _build_send_spec(
+                        gate_token=self._last_predicted_bonus
+                    )
+                    pending.append((task, meta, spec, epoch))
+                else:
+                    # Rebuild fresh
+                    self._grow_tree(prefill=False)
+                    task, meta, spec = await _build_send_spec()
+                    pending.append((task, meta, spec, epoch))
+
             # Log
             self._result_logger.log({
                 "client_idx": self._client_idx, "req_idx": req_idx,
@@ -2144,6 +2149,14 @@ class SpecExecClient:
                 "num_accepted_tokens": n_accepted,
             })
             step_idx += 1
+
+        # Drain remaining pending results (prevent stale requests for next query)
+        for task, _, _, _ in pending:
+            try:
+                await asyncio.wait_for(task, timeout=10.0)
+            except Exception:
+                pass
+        pending.clear()
 
         self._logger.info("ASYNC: finished req_idx=%d, steps=%d, eos=%s", req_idx, step_idx, eos_flag)
 
