@@ -2134,6 +2134,9 @@ class SpecExecClient:
                 output_tokens = torch.cat([actual_fresh, bonus_token], dim=0)
                 epoch += 1
                 self._rollback_speculation(spec, actual_fresh, bonus_token)
+                # Clear stale pending immediately (don't await old tree_1, tree_2, ...)
+                # Server gate will skip them anyway, responses arrive and get GC'd
+                pending.clear()
 
             # Output tokens
             self._prefix_tokens = torch.cat(
