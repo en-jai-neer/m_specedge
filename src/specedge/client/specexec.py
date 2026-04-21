@@ -2078,10 +2078,7 @@ class SpecExecClient:
                 _ema_build_time = _bt_ms
             else:
                 _ema_build_time = 0.5 * _bt_ms + 0.5 * _ema_build_time
-            # Compute adaptive pipeline depth: fill RTT with trees
-            _rtt_ms = SpecExecClient._shared_ema_server_rtt
-            if _rtt_ms is not None and _ema_build_time > 0:
-                _adaptive_depth = max(1, int(_rtt_ms / _ema_build_time) - 1)
+            # Note: adaptive depth is updated in main loop using actual RTT EMA
             return task, metadata, spec_info
 
         max_pipeline = int(os.environ.get("SPECEDGE_PIPELINE_DEPTH", "10"))
@@ -2119,7 +2116,7 @@ class SpecExecClient:
                     _ema_actual_rtt = 0.5 * _actual_rtt_ms + 0.5 * _ema_actual_rtt
                 # Update adaptive depth using actual RTT
                 if _ema_build_time and _ema_build_time > 0:
-                    _adaptive_depth = max(1, int(_ema_actual_rtt / _ema_build_time) - 1)
+                    _adaptive_depth = max(1, int(_ema_actual_rtt / _ema_build_time))
 
             # Discard stale
             if task_epoch < epoch:
