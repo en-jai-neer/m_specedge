@@ -157,7 +157,7 @@ def main(config_file: str):
             for passthrough in [
                 "SPECEDGE_PROFILE", "SPECEDGE_USE_TCP", "SPECEDGE_SKIP_MASK",
                 "SPECEDGE_BITMASK", "SPECEDGE_PIPELINED", "SPECEDGE_PIPELINE_DEPTH",
-                "SPECEDGE_NO_SPEC",
+                "SPECEDGE_NO_SPEC", "SPECEDGE_MAX_ADAPTIVE_BEAM",
             ]:
                 val = os.environ.get(passthrough)
                 if val:

@@ -165,7 +165,6 @@ class SpecExecClient:
         # Continuous async mode: fully pipelined draft+verify
         _use_continuous_async = (
             os.environ.get("SPECEDGE_PIPELINED", "0") == "1"
-            and getattr(config, 'additional_latency_ms', 0) > 0
         )
         if _use_continuous_async:
             self._logger.info("ASYNC: using continuous async draft loop")
@@ -709,7 +708,7 @@ class SpecExecClient:
         _draft_std_sum = 0.0
         _draft_stats_cnt = 0
 
-        max_beam_len = self._max_beam_len
+        max_beam_len = self._max_beam_len if not hasattr(self, '_beam_len_override') or self._beam_len_override is None else self._beam_len_override
         if self._proactive_type == "included" and self._proactive_draft:
             if self._adaptive_proactive:
                 proactive_levels = self._last_actual_proactive_depth
@@ -2057,10 +2056,13 @@ class SpecExecClient:
         _ema_build_time = None  # EMA of _build_send_spec time (ms)
         _ema_actual_rtt = None  # EMA of actual RTT (send to receive, ms)
         _adaptive_depth = 1    # computed pipeline depth
+        _ema_accepted = None   # EMA of accepted tokens per step
+        _adaptive_beam_len = self._max_beam_len  # dynamic beam length (1..5)
+        _max_adaptive_beam = int(os.environ.get("SPECEDGE_MAX_ADAPTIVE_BEAM", "5"))
 
         async def _build_send_spec(gate_token=None):
             """Build verify request from current tree, send, spec_accept, grow next."""
-            nonlocal _ema_build_time, _adaptive_depth
+            nonlocal _ema_build_time, _adaptive_depth, _adaptive_beam_len
             _bt0 = _time.perf_counter()
             task, metadata = self._build_verify_request(req_idx, pipeline_token_id=gate_token)
             metadata["_send_time"] = _time.perf_counter()
@@ -2070,7 +2072,9 @@ class SpecExecClient:
                 self._tree.status[:self._tree.end] == self._tree.CANDIDATE
             )[0]
             if candidates.numel() > 0:
+                self._beam_len_override = _adaptive_beam_len
                 self._grow_tree(prefill=False)
+                self._beam_len_override = None
             self._find_predicted_bonus(spec_info)
             _bt_ms = (_time.perf_counter() - _bt0) * 1000
             # Update EMA of build time
@@ -2081,7 +2085,7 @@ class SpecExecClient:
             # Note: adaptive depth is updated in main loop using actual RTT EMA
             return task, metadata, spec_info
 
-        max_pipeline = int(os.environ.get("SPECEDGE_PIPELINE_DEPTH", "10"))
+        max_pipeline = int(os.environ.get("SPECEDGE_PIPELINE_DEPTH", "20"))
 
         # Bootstrap: fill pipeline, but stop early if a result arrives
         self._grow_tree(prefill=False)
@@ -2136,7 +2140,9 @@ class SpecExecClient:
                 self._tree._init_attention_mask()
                 # Rebuild full pipeline
                 if not eos_flag and self._prefix_tokens.numel() < max_total:
+                    self._beam_len_override = _adaptive_beam_len
                     self._grow_tree(prefill=False)
+                    self._beam_len_override = None
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
                     _cur = 1
@@ -2167,6 +2173,13 @@ class SpecExecClient:
                 )
 
             speculation_valid = self._check_speculation(spec, actual_fresh, bonus_token)
+
+            # Update accepted tokens EMA → adaptive beam length
+            if _ema_accepted is None:
+                _ema_accepted = float(n_accepted)
+            else:
+                _ema_accepted = 0.5 * n_accepted + 0.5 * _ema_accepted
+            _adaptive_beam_len = min(_max_adaptive_beam, max(1, round(_ema_accepted)))
 
             if speculation_valid:
                 # Output fresh only (bonus deferred to next step's actual_fresh)
@@ -2210,7 +2223,9 @@ class SpecExecClient:
                     pending.append((task, meta, spec, epoch))
                 else:
                     # Rebuild fresh → send tree_N (no gate for first tree)
+                    self._beam_len_override = _adaptive_beam_len
                     self._grow_tree(prefill=False)
+                    self._beam_len_override = None
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
 
@@ -2241,8 +2256,10 @@ class SpecExecClient:
                     "proactive_depth_reduction": 0, "server_e2e_ms": server_e2e_ms,
                     "phase": "async", "speculation_valid": speculation_valid,
                     "adaptive_depth": _adaptive_depth,
+                    "adaptive_beam_len": _adaptive_beam_len,
                     "ema_build_ms": _ema_build_time,
                     "ema_actual_rtt_ms": _ema_actual_rtt,
+                    "ema_accepted": _ema_accepted,
                 },
                 "num_accepted_tokens": n_accepted,
             })
