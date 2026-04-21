@@ -2075,7 +2075,7 @@ class SpecExecClient:
         task, meta, spec = await _build_send_spec()
         pending.append((task, meta, spec, epoch))
         for _ in range(max_pipeline - 1):
-            await asyncio.sleep(0.001)  # yield to receive responses
+            await asyncio.sleep(0)  # yield to receive responses
             if pending[0][0].done():
                 break  # result arrived — process it before building more
             task, meta, spec = await _build_send_spec(
@@ -2116,7 +2116,7 @@ class SpecExecClient:
                     pending.append((task, meta, spec, epoch))
                     _cur = 1
                     while _cur < max_pipeline and not eos_flag and self._prefix_tokens.numel() < max_total:
-                        await asyncio.sleep(0.001)  # yield to receive responses
+                        await asyncio.sleep(0)  # yield to receive responses
                         if pending and pending[0][0].done():
                             break  # result arrived
                         task, meta, spec = await _build_send_spec(
