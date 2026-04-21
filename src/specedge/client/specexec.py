@@ -2070,11 +2070,13 @@ class SpecExecClient:
 
         max_pipeline = int(os.environ.get("SPECEDGE_PIPELINE_DEPTH", "1"))
 
-        # Bootstrap: fill pipeline to max_pipeline depth
+        # Bootstrap: fill pipeline, but stop early if a result arrives
         self._grow_tree(prefill=False)
         task, meta, spec = await _build_send_spec()
         pending.append((task, meta, spec, epoch))
         for _ in range(max_pipeline - 1):
+            if pending[0][0].done():
+                break  # result arrived — process it before building more
             task, meta, spec = await _build_send_spec(
                 gate_token=self._last_predicted_bonus
             )
@@ -2113,6 +2115,8 @@ class SpecExecClient:
                     pending.append((task, meta, spec, epoch))
                     _cur = 1
                     while _cur < max_pipeline and not eos_flag and self._prefix_tokens.numel() < max_total:
+                        if pending and pending[0][0].done():
+                            break  # result arrived
                         task, meta, spec = await _build_send_spec(
                             gate_token=self._last_predicted_bonus
                         )
@@ -2183,9 +2187,11 @@ class SpecExecClient:
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
 
-                # Fill pipeline: subsequent trees use predicted bonus (sent before next result)
+                # Fill pipeline: stop early if a result arrives (process it first)
                 _cur_pending = sum(1 for *_, e in pending if e == epoch)
                 while _cur_pending < max_pipeline and not eos_flag and self._prefix_tokens.numel() < max_total:
+                    if pending and pending[0][0].done():
+                        break  # result arrived — go process it
                     task, meta, spec = await _build_send_spec(
                         gate_token=self._last_predicted_bonus
                     )
