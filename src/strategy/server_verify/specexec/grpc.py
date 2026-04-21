@@ -237,9 +237,8 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         future_key = (request.client_idx, "spec") if request.speculative else request.client_idx
         self._logger.info("Received request: %s (spec=%s)", request.client_idx, request.speculative)
 
-        # Pipeline gate: if speculative_token_id is set (non-empty) and speculative=False,
-        # this is a pipeline-dependent request. Check if previous bonus matches.
-        # If not → skip processing entirely (return empty result, preserve server KV).
+        # Pipeline gate: check BEFORE latency simulation.
+        # If gate fails → return immediately (zero cost, no KV writes).
         _pipeline_token = request.speculative_token_id if not request.speculative else b""
         if _pipeline_token and len(_pipeline_token) >= 8:
             import numpy as np
@@ -250,17 +249,9 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
                     "PIPELINE GATE: SKIP (expected=%d, last_bonus=%d)",
                     _expected_bonus, _last,
                 )
-                # Return empty result without processing (no KV writes)
-                if self._additional_latency_ms > 0:
-                    await asyncio.sleep(self._additional_latency_ms / 1000 * 2)
                 return specedge_pb2.ValidateResponse(
                     selection=b"", prefill=0, server_e2e_ms=0.0,
                     speculative_verified=False, speculative_selection=b"",
-                )
-            else:
-                self._logger.info(
-                    "PIPELINE GATE: PASS (expected=%d, last_bonus=%s)",
-                    _expected_bonus, _last,
                 )
 
         fut = asyncio.Future()

@@ -2057,50 +2057,40 @@ class SpecExecClient:
                 if self._tree.end <= self._tree.prefix_len:
                     break
 
-                # Pipeline gate: send predicted bonus so server can skip if mismatch
+                # Pipeline gate: send predicted bonus for any speculation-dependent tree
                 _pipeline_tok = None
-                if not _did_fresh_grow and hasattr(self, '_last_predicted_bonus') and self._last_predicted_bonus is not None:
+                if current_epoch_pending > 0 and hasattr(self, '_last_predicted_bonus') and self._last_predicted_bonus is not None:
                     _pipeline_tok = self._last_predicted_bonus
-                    self._logger.info("GATE_CLIENT: sending pipeline_tok=%d", _pipeline_tok.item())
                 task, metadata = self._build_verify_request(req_idx, pipeline_token_id=_pipeline_tok)
                 await asyncio.sleep(0.001)
 
-                # Speculative accept: only for FIRST tree in produce batch.
-                # Second tree gets sent without further speculation to prevent prefix drift.
-                if current_epoch_pending == 0:
-                    # First tree: spec_accept + grow next
-                    spec_info = self._speculative_accept()
-                    spec_prefix = self._tree.prefix_len
-                    candidates = torch.where(
-                        self._tree.status[:self._tree.end] == self._tree.CANDIDATE
-                    )[0]
-                    if candidates.numel() > 0:
-                        self._grow_tree(prefill=False)
+                # Speculative accept + grow next tree
+                spec_info = self._speculative_accept()
+                spec_prefix = self._tree.prefix_len
+                candidates = torch.where(
+                    self._tree.status[:self._tree.end] == self._tree.CANDIDATE
+                )[0]
+                if candidates.numel() > 0:
+                    self._grow_tree(prefill=False)
 
-                    # Identify predicted bonus
-                    depth1_mask = (
-                        self._tree.parents[spec_prefix:self._tree.end] == spec_prefix - 1
-                    )
-                    if depth1_mask.any():
-                        child_indices = torch.where(depth1_mask)[0] + spec_prefix
-                        best_child = child_indices[
-                            self._tree.logprobs[child_indices].argmax()
-                        ]
-                        spec_info["predicted_bonus"] = self._tree.tokens[best_child].clone()
-                        self._last_predicted_bonus = self._tree.tokens[best_child].clone()
-                    else:
-                        spec_info["predicted_bonus"] = None
-                        self._last_predicted_bonus = None
-                    tree_ready = True
+                # Identify predicted bonus
+                depth1_mask = (
+                    self._tree.parents[spec_prefix:self._tree.end] == spec_prefix - 1
+                )
+                if depth1_mask.any():
+                    child_indices = torch.where(depth1_mask)[0] + spec_prefix
+                    best_child = child_indices[
+                        self._tree.logprobs[child_indices].argmax()
+                    ]
+                    spec_info["predicted_bonus"] = self._tree.tokens[best_child].clone()
+                    self._last_predicted_bonus = self._tree.tokens[best_child].clone()
                 else:
-                    # Second+ tree: no speculation, just send as-is
-                    spec_info = {"predicted_fresh": torch.tensor([], device=self._device),
-                                 "predicted_bonus": None, "orig_prefix_len": self._tree.prefix_len,
-                                 "orig_end": self._tree.end}
-                    tree_ready = False  # can't speculate further
+                    spec_info["predicted_bonus"] = None
+                    self._last_predicted_bonus = None
 
                 is_from_spec = not _did_fresh_grow
                 pending.append((task, metadata, spec_info, epoch, is_from_spec))
+                tree_ready = True
                 current_epoch_pending += 1
 
             # --- CONSUME: process one result ---
@@ -2122,16 +2112,17 @@ class SpecExecClient:
 
             # Process result — handle server pipeline gate (empty response)
             if result[0].numel() == 0:
-                # Server skipped this request (pipeline gate: previous speculation failed)
-                # Treat as chain break: rollback tree state to last confirmed prefix
-                self._logger.info("ASYNC: server pipeline gate, chain break")
+                # Server skipped this request (pipeline gate: bonus mismatch)
+                # Reset tree to match confirmed prefix_tokens
+                self._logger.info("ASYNC: server pipeline gate, resetting tree")
                 epoch += 1
                 tree_ready = False
-                # Reset tree to last confirmed state (prefix only)
-                self._tree.end = self._tree.prefix_len
-                self._tree.status[:self._tree.prefix_len] = self._tree.PROMPT
-                if self._tree.prefix_len > 0:
-                    self._tree.status[self._tree.prefix_len - 1] = self._tree.CANDIDATE
+                _confirmed = self._prefix_tokens.numel()
+                self._tree.prefix_len = _confirmed
+                self._tree.end = _confirmed
+                self._tree.status[:_confirmed] = self._tree.PROMPT
+                if _confirmed > 0:
+                    self._tree.status[_confirmed - 1] = self._tree.CANDIDATE
                 self._tree._init_attention_mask()
                 continue
 
@@ -2179,6 +2170,11 @@ class SpecExecClient:
             self._prefix_tokens = torch.cat(
                 [self._prefix_tokens, output_tokens.unsqueeze(0)], dim=-1
             )
+
+            # Keep tree.prefix_len synced with prefix_tokens after each result
+            _confirmed = self._prefix_tokens.numel()
+            if self._tree.prefix_len != _confirmed and _confirmed <= self._tree.end:
+                self._tree.prefix_len = _confirmed
 
             self._logger.info(
                 "ASYNC_DEBUG: step=%d tfspec=%s valid=%s added=%s bonus=%s "
