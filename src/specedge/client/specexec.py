@@ -2054,27 +2054,43 @@ class SpecExecClient:
         max_total = self._max_new_tokens + self._prefix_tokens.numel()
         step_idx = 1
 
+        _ema_build_time = None  # EMA of _build_send_spec time (ms)
+        _ema_actual_rtt = None  # EMA of actual RTT (send to receive, ms)
+        _adaptive_depth = 1    # computed pipeline depth
+
         async def _build_send_spec(gate_token=None):
             """Build verify request from current tree, send, spec_accept, grow next."""
+            nonlocal _ema_build_time, _adaptive_depth
+            _bt0 = _time.perf_counter()
             task, metadata = self._build_verify_request(req_idx, pipeline_token_id=gate_token)
+            metadata["_send_time"] = _time.perf_counter()
             await asyncio.sleep(0.001)  # yield to send request
             spec_info = self._speculative_accept()
-            # Grow next tree (GPU compute during server wait)
             candidates = torch.where(
                 self._tree.status[:self._tree.end] == self._tree.CANDIDATE
             )[0]
             if candidates.numel() > 0:
                 self._grow_tree(prefill=False)
             self._find_predicted_bonus(spec_info)
+            _bt_ms = (_time.perf_counter() - _bt0) * 1000
+            # Update EMA of build time
+            if _ema_build_time is None:
+                _ema_build_time = _bt_ms
+            else:
+                _ema_build_time = 0.5 * _bt_ms + 0.5 * _ema_build_time
+            # Compute adaptive pipeline depth: fill RTT with trees
+            _rtt_ms = SpecExecClient._shared_ema_server_rtt
+            if _rtt_ms is not None and _ema_build_time > 0:
+                _adaptive_depth = max(1, int(_rtt_ms / _ema_build_time) - 1)
             return task, metadata, spec_info
 
-        max_pipeline = int(os.environ.get("SPECEDGE_PIPELINE_DEPTH", "1"))
+        max_pipeline = int(os.environ.get("SPECEDGE_PIPELINE_DEPTH", "10"))
 
         # Bootstrap: fill pipeline, but stop early if a result arrives
         self._grow_tree(prefill=False)
         task, meta, spec = await _build_send_spec()
         pending.append((task, meta, spec, epoch))
-        for _ in range(max_pipeline - 1):
+        for _ in range(min(max_pipeline, _adaptive_depth) - 1):
             await asyncio.sleep(0)  # yield to receive responses
             if pending[0][0].done():
                 break  # result arrived — process it before building more
@@ -2092,6 +2108,18 @@ class SpecExecClient:
             task, meta, spec, task_epoch = pending[0]
             result = await task
             pending.popleft()
+            # Measure actual RTT (send → receive wall time)
+            _recv_time = _time.perf_counter()
+            _send_time = meta.get("_send_time", _recv_time)
+            _actual_rtt_ms = (_recv_time - _send_time) * 1000
+            if _actual_rtt_ms > 0 and _actual_rtt_ms < 10000:  # sanity
+                if _ema_actual_rtt is None:
+                    _ema_actual_rtt = _actual_rtt_ms
+                else:
+                    _ema_actual_rtt = 0.5 * _actual_rtt_ms + 0.5 * _ema_actual_rtt
+                # Update adaptive depth using actual RTT
+                if _ema_build_time and _ema_build_time > 0:
+                    _adaptive_depth = max(1, int(_ema_actual_rtt / _ema_build_time) - 1)
 
             # Discard stale
             if task_epoch < epoch:
@@ -2115,7 +2143,8 @@ class SpecExecClient:
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
                     _cur = 1
-                    while _cur < max_pipeline and not eos_flag and self._prefix_tokens.numel() < max_total:
+                    _eff = min(max_pipeline, _adaptive_depth)
+                    while _cur < _eff and not eos_flag and self._prefix_tokens.numel() < max_total:
                         await asyncio.sleep(0)  # yield to receive responses
                         if pending and pending[0][0].done():
                             break  # result arrived
@@ -2189,10 +2218,11 @@ class SpecExecClient:
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
 
-                # Fill pipeline: stop early if a result arrives (process it first)
+                # Fill pipeline: adaptive depth (RTT/build - 1) + early exit on result
                 _cur_pending = sum(1 for *_, e in pending if e == epoch)
-                while _cur_pending < max_pipeline and not eos_flag and self._prefix_tokens.numel() < max_total:
-                    await asyncio.sleep(0.001)  # yield to receive gRPC responses
+                _effective_max = min(max_pipeline, _adaptive_depth)
+                while _cur_pending < _effective_max and not eos_flag and self._prefix_tokens.numel() < max_total:
+                    await asyncio.sleep(0)  # yield to receive gRPC responses
                     if pending and pending[0][0].done():
                         break  # result arrived — go process it
                     task, meta, spec = await _build_send_spec(
@@ -2212,6 +2242,9 @@ class SpecExecClient:
                     "prefill": 0, "proactive": False, "prev_proactive": False,
                     "proactive_depth_reduction": 0, "server_e2e_ms": server_e2e_ms,
                     "phase": "async", "speculation_valid": speculation_valid,
+                    "adaptive_depth": _adaptive_depth,
+                    "ema_build_ms": _ema_build_time,
+                    "ema_actual_rtt_ms": _ema_actual_rtt,
                 },
                 "num_accepted_tokens": n_accepted,
             })
