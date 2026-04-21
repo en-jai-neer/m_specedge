@@ -2124,6 +2124,16 @@ class SpecExecClient:
             actual_fresh, bonus_token, n_accepted, server_e2e_ms = (
                 self._process_verify_result(result, meta)
             )
+
+            # Extract server's actual bonus from response (for gate token — 100% match)
+            _srv_bonus_bytes = result[7] if len(result) > 7 else b""
+            if _srv_bonus_bytes and len(_srv_bonus_bytes) >= 8:
+                import numpy as np
+                self._server_reported_bonus = torch.tensor(
+                    [int(np.frombuffer(_srv_bonus_bytes[:8], dtype=np.int64)[0])],
+                    device=self._device,
+                )
+
             speculation_valid = self._check_speculation(spec, actual_fresh, bonus_token)
 
             if speculation_valid:
@@ -2156,22 +2166,24 @@ class SpecExecClient:
                     self._prefix_tokens = self._prefix_tokens[:, :-trim]
                 eos_flag = True
 
-            # Send next trees (pipeline=2: always keep 2 in-flight)
+            # Send next trees — use server's reported bonus for gate (100% match)
+            # instead of draft model's predicted bonus (42% match)
+            _gate_tok = getattr(self, '_server_reported_bonus', self._last_predicted_bonus)
+
             if not eos_flag and self._prefix_tokens.numel() < max_total:
                 if speculation_valid:
-                    # Pre-built tree ready → send with gate
+                    # Pre-built tree ready → send with server's bonus as gate
                     task, meta, spec = await _build_send_spec(
-                        gate_token=self._last_predicted_bonus
+                        gate_token=_gate_tok
                     )
                     pending.append((task, meta, spec, epoch))
                 else:
-                    # Rebuild fresh → send tree_N
+                    # Rebuild fresh → send tree_N (no gate for first tree)
                     self._grow_tree(prefill=False)
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
 
-                # Fill pipeline: send extra trees speculatively (with gate)
-                # Count current-epoch pending to avoid overfilling
+                # Fill pipeline: subsequent trees use predicted bonus (sent before next result)
                 _cur_pending = sum(1 for *_, e in pending if e == epoch)
                 while _cur_pending < max_pipeline and not eos_flag and self._prefix_tokens.numel() < max_total:
                     task, meta, spec = await _build_send_spec(
