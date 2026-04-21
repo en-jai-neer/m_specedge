@@ -246,18 +246,86 @@ proactive tree는 각 depth에서 **top-5** children만 유지 (max_branch_width
 
 1. **Wider proactive tree (branch=32)**: match rate 4% → ~15-20% 예상. 하지만 budget 초과로 tree 깊이 감소 → net effect 불명
 2. **서버 prediction hint**: 서버가 tree_N response에 "다음에 이 토큰이 올 거다" hint 포함 → proactive가 이 hint를 root으로 사용 (이미 bonus token으로 하고 있음)
-3. **Full async draft**: draft를 서버 결과 없이 **여러 depth** 미리 진행. 서버 결과가 오면 rollback/confirm. speculative consumption보다 근본적 접근.
+3. **Full async draft**: draft를 서버 결과 없이 **여러 depth** 미리 진행. 서버 결과가 오면 rollback/confirm. speculative consumption보다 근본적 접근. → **구현 완료 (아래 참조)**
 4. **포기하고 다른 연구**: pipelined verification의 이론적 이점은 명확하지만, 1.7B↔14B agreement 70%에서 proactive tree의 좁은 branch가 병목. EAGLE head(같은 모델 기반)면 agreement ~95%라 match rate 훨씬 높을 것.
 
+## Continuous Async Draft (2026-04-20) — Full Async 구현
+
+### 아키텍처
+
+Interleaved build+verify: GPU가 항상 다음 tree 빌드 중, 결과 도착 시 pre-built tree 즉시 send.
+
+```
+build tree_0 → send → [spec_accept + grow tree_1] → await result_0
+  → valid? → send tree_1 즉시! → [spec + grow tree_2] → await result_1
+  → invalid? → rollback → grow fresh → send → [spec + grow] → await
+```
+
+### 핵심 구현
+
+- `_generate_continuous_async()`: interleaved 메인 루프
+- `_build_send_spec()`: async helper (send + spec_accept + grow_next)
+- `_build_verify_request()`: preprocess + send (metadata 클론)
+- `_process_verify_result()`: cloned metadata로 acceptance 계산
+- `_speculative_accept()`: reorder to predicted path
+- `_rollback_speculation()`: 실패 시 tree 복원 + KV re-forward
+- `_find_predicted_bonus()`: spec tree에서 bonus 추출
+- Server gate: `speculative_token_id` vs `_pipeline_bonus` 비교, 불일치 시 skip
+
+### No-strip token accounting
+
+Valid speculation → output `actual_fresh` only (bonus 미포함).  
+Bonus는 다음 step의 `actual_fresh` 첫 토큰으로 자연 포함.  
+→ `tree.prefix_len`과 `prefix_tokens` 완벽 동기화.
+
+### Beam Length Sweep (SpecBench +50ms, temp=0, 32q×512tok)
+
+End-to-end time (동일 output):
+| Beam | E2E Time | vs Baseline |
+|---|---|---|
+| 2 | 523.8s | +58% |
+| 3 | 405.2s | +22% |
+| 5 | 329.9s | -0.3% |
+| 6 | 322.3s | -2.6% |
+| **7** | **320.8s** | **-3.0% (최적)** |
+| 8 | 325.9s | -1.5% |
+| Baseline(4) | 330.8s | — |
+
+**최적: beam_len=6-7 at +50ms latency.**
+- beam<5: accept/step 낮아 step 수 증가 → 느림
+- beam=7: RTT 동안 deeper tree 빌드 → accept/step 증가
+- beam>7: grow_tree가 RTT 초과 → critical path에 build time
+
+### Fair Comparison: Baseline proactive beam_len=8
+
+Baseline의 adaptive proactive도 budget=142ms에서 depth 6까지 빌드 가능 (원래 config: `proactive.max_beam_len: 8`).
+
+| Config | E2E | Accept/step | Depth |
+|---|---|---|---|
+| Baseline beam=4 | 330.8s | 4.4 | 4 |
+| Baseline beam=8 (adaptive→6) | 330.5s | 5.83 | 6 |
+| **Async beam=7** | **320.8s** | **5.75** | **7** |
+
+**Async beam=7이 baseline beam=8 대비 -2.9% (10초 절감).**
+
+Baseline은 proactive depth를 올려도 E2E 불변 (330.8→330.5, -0.1%). 이유:
+- Baseline: grow_tree(depth 0-2) + wait 중 proactive(depth 6). **grow_tree가 critical path에 있음** (~46ms).
+- Async valid: grow_tree 0 (skip) + wait 중 spec+grow(7 depth). **grow_tree가 critical path에 없음**.
+
+핵심 차이: baseline은 매 step에서 grow_tree(46ms)가 RTT 앞에 직렬. Async는 valid step에서 이걸 skip → RTT만 기다림.
+
+### Correctness
+
+- temp=0에서 8/8 correct (prefix match = overshoot 차이만)
+- Server gate: bonus 불일치 시 서버에서 즉시 skip (KV 보호)
+- Speculation valid rate: ~38-42% at beam=4
+
 ## 환경변수
 
-- `SPECEDGE_PIPELINED=1`: speculative request 활성화
-- `additional_latency_ms > 0`: 0ms에서 speculative skip (latency guard)
-
-## 환경변수
-
-- `SPECEDGE_PIPELINED=1`: 클라이언트에서 speculative request 전송 활성화
-- `additional_latency_ms > 0`: latency 있을 때만 speculative 전송 (0ms guard)
+- `SPECEDGE_PIPELINED=1`: continuous async 모드 활성화
+- `SPECEDGE_PIPELINE_DEPTH=N`: pipeline depth (default 2)
+- `SPECEDGE_NO_SPEC=1`: speculation 비활성화 (디버깅용)
+- `additional_latency_ms > 0`: 0ms에서 async skip (latency guard)
 
 ## 파일
 
