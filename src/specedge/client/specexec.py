@@ -2051,10 +2051,19 @@ class SpecExecClient:
             self._find_predicted_bonus(spec_info)
             return task, metadata, spec_info
 
-        # Bootstrap: build tree_0, send, prepare tree_1
+        max_pipeline = int(os.environ.get("SPECEDGE_PIPELINE_DEPTH", "1"))
+
+        # Bootstrap: build tree_0, send
         self._grow_tree(prefill=False)
         task, meta, spec = await _build_send_spec()
         pending.append((task, meta, spec, epoch))
+
+        # Pipeline=2: send tree_1 immediately (speculative, with gate token)
+        if max_pipeline >= 2:
+            task, meta, spec = await _build_send_spec(
+                gate_token=self._last_predicted_bonus
+            )
+            pending.append((task, meta, spec, epoch))
 
         # Main loop
         while self._prefix_tokens.numel() < max_total and not eos_flag:
@@ -2120,7 +2129,7 @@ class SpecExecClient:
                     self._prefix_tokens = self._prefix_tokens[:, :-trim]
                 eos_flag = True
 
-            # Send next tree (only if not done)
+            # Send next trees (pipeline=2: always keep 2 in-flight)
             if not eos_flag and self._prefix_tokens.numel() < max_total:
                 if speculation_valid:
                     # Pre-built tree ready → send with gate
@@ -2129,9 +2138,16 @@ class SpecExecClient:
                     )
                     pending.append((task, meta, spec, epoch))
                 else:
-                    # Rebuild fresh
+                    # Rebuild fresh → send tree_N
                     self._grow_tree(prefill=False)
                     task, meta, spec = await _build_send_spec()
+                    pending.append((task, meta, spec, epoch))
+
+                # Pipeline=2: send tree_N+1 speculatively (with gate)
+                if max_pipeline >= 2 and not eos_flag and self._prefix_tokens.numel() < max_total:
+                    task, meta, spec = await _build_send_spec(
+                        gate_token=self._last_predicted_bonus
+                    )
                     pending.append((task, meta, spec, epoch))
 
             # Log

@@ -38,6 +38,7 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
 
         self._resp_futures = defaultdict(deque)  # per-key FIFO queue of futures
         self._resp_lock = threading.Lock()
+        self._client_locks = defaultdict(asyncio.Lock)  # serialize per-client requests
 
         self._resp_queue_task = self._loop.create_task(self._init_resp_queue_loop())
         self._init_inference_loop()
@@ -236,23 +237,6 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         # Use different future key for speculative requests to avoid conflict
         future_key = (request.client_idx, "spec") if request.speculative else request.client_idx
         self._logger.info("Received request: %s (spec=%s)", request.client_idx, request.speculative)
-
-        # Pipeline gate: check BEFORE latency simulation.
-        # If gate fails → return immediately (zero cost, no KV writes).
-        _pipeline_token = request.speculative_token_id if not request.speculative else b""
-        if _pipeline_token and len(_pipeline_token) >= 8:
-            import numpy as np
-            _expected_bonus = int(np.frombuffer(_pipeline_token[:8], dtype=np.int64)[0])
-            _last = getattr(self, '_last_bonus_token', {}).get(request.client_idx, None)
-            if _last is not None and _expected_bonus != _last:
-                self._logger.info(
-                    "PIPELINE GATE: SKIP (expected=%d, last_bonus=%d)",
-                    _expected_bonus, _last,
-                )
-                return specedge_pb2.ValidateResponse(
-                    selection=b"", prefill=0, server_e2e_ms=0.0,
-                    speculative_verified=False, speculative_selection=b"",
-                )
 
         fut = asyncio.Future()
 
@@ -702,6 +686,33 @@ class InferenceController:
 
                     req = specedge_pb2.ValidateRequest()
                     req.ParseFromString(raw_data)
+
+                    # Skip old-style speculative requests — let _process_speculative handle via get_nowait()
+                    if req.speculative:
+                        self._pending_speculative_raw = raw_data
+                        continue
+
+                    with open("/tmp/gate_debug.log", "a") as _gf:
+                        _gf.write(f"REQ: client={req.client_idx} spec={req.speculative} tok_len={len(req.speculative_token_id)}\n")
+
+                    # Pipeline gate (in inference loop — FIFO guarantees tree_0 done)
+                    _pipe_tok = req.speculative_token_id if not req.speculative else b""
+                    if _pipe_tok and len(_pipe_tok) >= 8:
+                        import numpy as np
+                        _expected = int(np.frombuffer(_pipe_tok[:8], dtype=np.int64)[0])
+                        _last = getattr(self, '_inf_last_bonus', {}).get(req.client_idx, None)
+                        with open("/tmp/gate_debug.log", "a") as _gf:
+                            _gf.write(f"GATE CHECK: expected={_expected} last={_last}\n")
+                        if _last is None or _expected != _last:
+                            with open("/tmp/gate_debug.log", "a") as _gf:
+                                _gf.write(f"GATE SKIP: client={req.client_idx} expected={_expected} bonus={_last}\n")
+                            # Return empty result — don't process, preserve KV
+                            self._resp_queue.put((
+                                (b"", 0, 0.0, 0, 0, b"", False, b"", 0),
+                                req.client_idx,
+                            ))
+                            continue
+
                     self._request_batches.append(req)
 
                 if len(self._request_batches) == 0:
@@ -1111,6 +1122,15 @@ class InferenceController:
             # Reorder KV for tree_N acceptance
             bonus_per_batch = self._reorder_kv_cache(selection=selection)
 
+            # Save bonus for pipeline gate (before sending response)
+            if not hasattr(self, '_inf_last_bonus'):
+                self._inf_last_bonus = {}
+            for batch_idx, client_idx in enumerate(self._client_indices):
+                if client_idx != -1:
+                    self._inf_last_bonus[client_idx.item()] = int(bonus_per_batch[batch_idx])
+                    with open("/tmp/gate_debug.log", "a") as _gf:
+                        _gf.write(f"BONUS SAVED: client={client_idx.item()} bonus={int(bonus_per_batch[batch_idx])}\n")
+
             # Send normal response FIRST (don't delay for speculative)
             for batch_idx, client_idx in enumerate(self._client_indices):
                 if client_idx == -1:
@@ -1135,10 +1155,13 @@ class InferenceController:
             self._logger.info("PROFILE: %s", prof_str)
 
         # AFTER normal response sent: check for speculative request (non-blocking)
-        # This runs AFTER resp_queue.put for tree_N, so normal response is not delayed.
+        # First check saved speculative from gate loop, then try get_nowait
         if not gap_only:
             try:
-                spec_raw = self._recv_queue.get_nowait()
+                spec_raw = getattr(self, '_pending_speculative_raw', None)
+                self._pending_speculative_raw = None
+                if spec_raw is None:
+                    spec_raw = self._recv_queue.get_nowait()
                 if spec_raw is not None:
                     spec_req = specedge_pb2.ValidateRequest()
                     spec_req.ParseFromString(spec_raw)
