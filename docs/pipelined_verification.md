@@ -314,6 +314,34 @@ Baseline은 proactive depth를 올려도 E2E 불변 (330.8→330.5, -0.1%). 이�
 
 핵심 차이: baseline은 매 step에서 grow_tree(46ms)가 RTT 앞에 직렬. Async는 valid step에서 이걸 skip → RTT만 기다림.
 
+### Pipeline=2 Results (32q×512tok, +50ms)
+
+Pipeline=2: 2 trees in-flight simultaneously. Server gate in inference loop skips tree_1 when tree_0 bonus mismatches.
+
+| Config | E2E | vs Baseline | Valid% |
+|---|---|---|---|
+| P2 beam=3 | 360.7s | +9.0% | 41.9% |
+| P2 beam=4 | 352.7s | +6.6% | 35.2% |
+| P2 beam=5 | 362.6s | +9.6% | 30.2% |
+
+P2는 같은 beam에서 P1 대비 ~11% 빠름 (P2-bl3: 360.7 vs P1-bl3: 405.2). 하지만 beam이 작아서 baseline보다 느림. 더 높은 latency (+100ms+)에서 P2 이점 증가 예상.
+
+**3 bugs fixed for pipeline=2:**
+1. `get_nowait()` 제거 — pipeline request 탈취 방지
+2. Budget trim in `_build_verify_request` — n_input 초과 방지
+3. `reorder_by_sequence` 빈 dest 방지 — `new_len > prefix_len` 조건 추가
+
+### +100ms Latency Results (32q×512tok)
+
+| Config | +50ms E2E | +100ms E2E |
+|---|---|---|
+| Baseline beam=4 | 330.8s | 481.6s |
+| P2 beam=3 | 360.7s (+9%) | 495.6s (+3%) |
+| P2 beam=4 | 352.7s (+7%) | 470.8s (-2.2%) |
+| **P2 beam=5** | 362.6s (+10%) | **457.1s (-5.1%)** |
+
+**Pipeline=2는 latency가 높을수록 이점 증가.** +100ms에서 beam=5가 -5.1% (24.5초 절감). Pipeline의 핵심 이점: tree_1이 tree_0 처리 동안 서버 queue에 대기 → valid시 RTT 1회 절약.
+
 ### Correctness
 
 - temp=0에서 8/8 correct (prefix match = overshoot 차이만)
