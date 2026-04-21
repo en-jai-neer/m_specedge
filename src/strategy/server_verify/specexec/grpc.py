@@ -713,6 +713,10 @@ class InferenceController:
                         if _last is None or _expected != _last:
                             with open("/tmp/gate_debug.log", "a") as _gf:
                                 _gf.write(f"GATE SKIP: client={req.client_idx} expected={_expected} bonus={_last}\n")
+                            # Invalidate bonus so ALL subsequent pipeline trees also skip
+                            if not hasattr(self, '_inf_last_bonus'):
+                                self._inf_last_bonus = {}
+                            self._inf_last_bonus[req.client_idx] = -1  # invalid marker
                             # Return empty result — don't process, preserve KV
                             self._resp_queue.put((
                                 (b"", 0, 0.0, 0, 0, b"", False, b"", 0),

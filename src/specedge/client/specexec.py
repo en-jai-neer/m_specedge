@@ -2070,13 +2070,11 @@ class SpecExecClient:
 
         max_pipeline = int(os.environ.get("SPECEDGE_PIPELINE_DEPTH", "1"))
 
-        # Bootstrap: build tree_0, send
+        # Bootstrap: fill pipeline to max_pipeline depth
         self._grow_tree(prefill=False)
         task, meta, spec = await _build_send_spec()
         pending.append((task, meta, spec, epoch))
-
-        # Pipeline=2: send tree_1 immediately (speculative, with gate token)
-        if max_pipeline >= 2:
+        for _ in range(max_pipeline - 1):
             task, meta, spec = await _build_send_spec(
                 gate_token=self._last_predicted_bonus
             )
@@ -2113,11 +2111,13 @@ class SpecExecClient:
                     self._grow_tree(prefill=False)
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
-                    if max_pipeline >= 2 and not eos_flag and self._prefix_tokens.numel() < max_total:
+                    _cur = 1
+                    while _cur < max_pipeline and not eos_flag and self._prefix_tokens.numel() < max_total:
                         task, meta, spec = await _build_send_spec(
                             gate_token=self._last_predicted_bonus
                         )
                         pending.append((task, meta, spec, epoch))
+                        _cur += 1
                 continue
 
             # Process result
@@ -2167,12 +2167,15 @@ class SpecExecClient:
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
 
-                # Pipeline=2: send tree_N+1 speculatively (with gate)
-                if max_pipeline >= 2 and not eos_flag and self._prefix_tokens.numel() < max_total:
+                # Fill pipeline: send extra trees speculatively (with gate)
+                # Count current-epoch pending to avoid overfilling
+                _cur_pending = sum(1 for *_, e in pending if e == epoch)
+                while _cur_pending < max_pipeline and not eos_flag and self._prefix_tokens.numel() < max_total:
                     task, meta, spec = await _build_send_spec(
                         gate_token=self._last_predicted_bonus
                     )
                     pending.append((task, meta, spec, epoch))
+                    _cur_pending += 1
 
             # Log
             self._result_logger.log({
