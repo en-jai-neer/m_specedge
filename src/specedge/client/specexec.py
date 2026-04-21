@@ -1742,6 +1742,23 @@ class SpecExecClient:
         if target_parent_indices.numel() > 0:
             input_token_map_bool[target_parent_indices] = True
 
+        # Budget trim: ensure input doesn't exceed server's max beam size
+        n_input = input_token_map_bool.sum().item()
+        if n_input > self._max_n_beams + 1:
+            excess = n_input - (self._max_n_beams + 1)
+            drop_indices = (
+                self._tree.logprobs[target_token_indices]
+                .topk(k=excess, largest=False)
+                .indices
+            )
+            drop_tree_indices = target_token_indices[drop_indices]
+            target_token_map_bool[drop_tree_indices] = False
+            input_token_map_bool[drop_tree_indices] = False
+            target_token_indices = torch.where(target_token_map_bool)[0]
+            target_parent_indices = self._tree.parents[: self._tree.end][
+                target_token_map_bool
+            ]
+
         # Build input tensors
         input_ids = self._tree.tokens[: self._tree.end][
             input_token_map_bool

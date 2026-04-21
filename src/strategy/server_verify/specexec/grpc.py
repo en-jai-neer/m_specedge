@@ -1154,14 +1154,13 @@ class InferenceController:
             prof_str = " | ".join(f"{k}={v:.2f}ms" for k, v in _prof.items())
             self._logger.info("PROFILE: %s", prof_str)
 
-        # AFTER normal response sent: check for speculative request (non-blocking)
-        # First check saved speculative from gate loop, then try get_nowait
+        # AFTER normal response sent: process saved speculative request (if any).
+        # Only process _pending_speculative_raw (old-style speculative with speculative=True).
+        # Do NOT call get_nowait() — it steals pipeline=2 normal requests from the queue.
         if not gap_only:
             try:
                 spec_raw = getattr(self, '_pending_speculative_raw', None)
                 self._pending_speculative_raw = None
-                if spec_raw is None:
-                    spec_raw = self._recv_queue.get_nowait()
                 if spec_raw is not None:
                     spec_req = specedge_pb2.ValidateRequest()
                     spec_req.ParseFromString(spec_raw)
@@ -1174,9 +1173,6 @@ class InferenceController:
                             spec_verified, spec_sel,
                         )
                         self._resp_queue.put((spec_resp, (spec_req.client_idx, "spec")))
-                        self._logger.info("PIPELINED: spec %s", "MATCH" if spec_verified else "MISS")
-                    else:
-                        self._request_batches.append(spec_req)
             except Exception:
                 pass
 

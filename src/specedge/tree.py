@@ -145,7 +145,7 @@ class Tree:
             )
             new_len = self.prefix_len
 
-        if torch.any(seq_mask[self.prefix_len :]):
+        if new_len > self.prefix_len and torch.any(seq_mask[self.prefix_len :]):
             src_indices = seq_indices[seq_indices >= self.prefix_len]
             dest_indices = torch.arange(self.prefix_len, new_len, device=self._device)
 
