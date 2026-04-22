@@ -701,8 +701,22 @@ class InferenceController:
                     # Pipeline gate: bonus-only check (last_fresh removed — different tree
                     # flattening on client vs server makes last_fresh unreliable)
                     _pipe_tok = req.speculative_token_id if not req.speculative else b""
+
+                    # No gate = fresh tree after break → reset chain_broken + flush stale
+                    if self._pipeline_mode and (not _pipe_tok or len(_pipe_tok) < 8):
+                        if hasattr(self, '_chain_broken'):
+                            self._chain_broken[req.client_idx] = False
+
                     if _pipe_tok and len(_pipe_tok) >= 8:
                         self._pipeline_mode = True
+                        # Fast reject: chain already broken → skip gate check + verify
+                        if getattr(self, '_chain_broken', {}).get(req.client_idx, False):
+                            self._logger.info("CHAIN_REJECT: client=%d (chain broken, skipping verify)", req.client_idx)
+                            self._resp_queue.put((
+                                (b"", 0, 0.0, 0, 0, b"", False, b"", 0),
+                                req.client_idx,
+                            ))
+                            continue
                         import numpy as np
                         _gate_vals = np.frombuffer(_pipe_tok[:min(len(_pipe_tok), 16)], dtype=np.int64)
                         _expected_bonus = int(_gate_vals[1]) if len(_gate_vals) >= 2 else int(_gate_vals[0])
@@ -713,6 +727,9 @@ class InferenceController:
                                           req.client_idx, _expected_bonus, _actual_bonus, _match)
                         if not _match:
                             # Do NOT poison _inf_last_bonus — keep previous valid bonus
+                            # Set chain_broken → skip subsequent gated trees without verify
+                            if hasattr(self, '_chain_broken'):
+                                self._chain_broken[req.client_idx] = True
                             self._resp_queue.put((
                                 (b"", 0, 0.0, 0, 0, b"", False, b"", 0),
                                 req.client_idx,
@@ -1133,16 +1150,18 @@ class InferenceController:
                 if not hasattr(self, '_inf_last_bonus'):
                     self._inf_last_bonus = {}
                 import numpy as _np
+                if not hasattr(self, '_chain_broken'):
+                    self._chain_broken = {}
                 for batch_idx, client_idx in enumerate(self._client_indices):
                     if client_idx != -1:
+                        _cid = client_idx.item()
                         _n_accepted = actual_n_beams_per_batch[batch_idx]
                         _bonus = int(bonus_per_batch[batch_idx])
                         _last_fresh = int(self._pipeline_last_fresh[batch_idx])
                         if _n_accepted > 0:
-                            self._inf_last_bonus[client_idx.item()] = (_last_fresh, _bonus)
-                            self._logger.info("BONUS_STORE: client=%d last_fresh=%d bonus=%d n_accepted=%d", client_idx.item(), _last_fresh, _bonus, _n_accepted)
+                            self._inf_last_bonus[_cid] = (_last_fresh, _bonus)
                         else:
-                            self._logger.info("BONUS_SKIP: client=%d n_accepted=0, keeping old bonus=%s", client_idx.item(), self._inf_last_bonus.get(client_idx.item()))
+                            self._logger.info("BONUS_SKIP: client=%d n_accepted=0, keeping old bonus=%s", _cid, self._inf_last_bonus.get(_cid))
                 for batch_idx, client_idx in enumerate(self._client_indices):
                     if client_idx == -1:
                         continue

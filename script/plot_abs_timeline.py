@@ -117,16 +117,19 @@ def plot_pipeline(jsonl_path, output_path, max_time_s=5.0, net_latency_ms=50, st
                 ax.barh(y_edge, _bspec, left=_fl, height=bh, color='#CE93D8', edgecolor='#AB47BC', linewidth=0.5, alpha=0.5)
                 ax.barh(y_edge, _fill_dur_each - _bspec, left=_fl + _bspec, height=bh, color='#4CAF50', edgecolor='#2E7D32', linewidth=0.8, alpha=0.6)
 
-        # Server: net → verify → net (from tree_sent)
-        if tree_sent > 0:
+        # Server: net → verify → net (back-calculated from recv time)
+        if recv > 0:
             net = net_latency_ms / 1000
             srv = server_ms / 1000
-            ax.barh(y_srv, net, left=tree_sent, height=bh, color='#FFE082', edgecolor='none', alpha=0.8)
-            ax.barh(y_srv, srv, left=tree_sent + net, height=bh, color='#2196F3', edgecolor='none', alpha=0.85)
-            ax.barh(y_srv, net, left=tree_sent + net + srv, height=bh, color='#FFE082', edgecolor='none', alpha=0.8)
-            # Result arrival line
-            result_t = tree_sent + net + srv + net
-            ax.plot([result_t, result_t], [y_srv + bh, y_edge - bh/2],
+            # Result arrived at recv, so work backwards:
+            net_return_start = recv - net          # network return started
+            verify_start = net_return_start - srv  # server verify started
+            net_send_start = verify_start - net    # network send started
+            ax.barh(y_srv, net, left=net_send_start, height=bh, color='#FFE082', edgecolor='none', alpha=0.8)
+            ax.barh(y_srv, srv, left=verify_start, height=bh, color='#2196F3', edgecolor='none', alpha=0.85)
+            ax.barh(y_srv, net, left=net_return_start, height=bh, color='#FFE082', edgecolor='none', alpha=0.8)
+            # Result arrival line at recv
+            ax.plot([recv, recv], [y_srv + bh, y_edge - bh/2],
                     color='#2196F3', linewidth=1, linestyle=':', alpha=0.4)
 
         # Gate skip × marks at server reject time (sent + network delay)
