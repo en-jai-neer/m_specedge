@@ -3,7 +3,7 @@
 Works for both pipeline (abs_recv, abs_send_start, etc.) and
 baseline (abs_draft_start, abs_before_verify, abs_after_verify).
 
-Usage: python script/plot_abs_timeline.py result/demo/EXP/client_0.jsonl [output.png] [max_time_s]
+Usage: python script/plot_abs_timeline.py result/demo/EXP/client_0.jsonl [output.png] [window_s] [mode] [start_s]
 """
 import json
 import sys
@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 
 
-def plot_pipeline(jsonl_path, output_path, max_time_s=5.0, net_latency_ms=50):
+def plot_pipeline(jsonl_path, output_path, max_time_s=5.0, net_latency_ms=50, start_time_s=0.0):
     with open(jsonl_path) as f:
         lines = [json.loads(l) for l in f if l.strip()]
 
@@ -89,7 +89,7 @@ def plot_pipeline(jsonl_path, output_path, max_time_s=5.0, net_latency_ms=50):
         else:
             ax.plot(log_t, y_edge + bh/2 + 0.08, 'v', color='#D32F2F', markersize=7, zorder=5)
 
-    ax.set_xlim(-0.05, max_time_s)
+    ax.set_xlim(start_time_s - 0.05, max_time_s)
     ax.set_ylim(-0.5, 1.8)
     ax.set_yticks([y_srv, y_edge])
     ax.set_yticklabels(['Server', 'Edge'])
@@ -114,7 +114,7 @@ def plot_pipeline(jsonl_path, output_path, max_time_s=5.0, net_latency_ms=50):
     print(f'Saved: {output_path}')
 
 
-def plot_baseline(jsonl_path, output_path, max_time_s=5.0, net_latency_ms=50):
+def plot_baseline(jsonl_path, output_path, max_time_s=5.0, net_latency_ms=50, start_time_s=0.0):
     with open(jsonl_path) as f:
         lines = [json.loads(l) for l in f if l.strip()]
 
@@ -162,7 +162,7 @@ def plot_baseline(jsonl_path, output_path, max_time_s=5.0, net_latency_ms=50):
         if prev_proactive:
             ax.plot(draft_start, y_edge + bh/2 + 0.08, '^', color='#AB47BC', markersize=6, zorder=5)
 
-    ax.set_xlim(-0.05, max_time_s)
+    ax.set_xlim(start_time_s - 0.05, max_time_s)
     ax.set_ylim(-0.5, 1.8)
     ax.set_yticks([y_srv, y_edge])
     ax.set_yticklabels(['Server', 'Edge'])
@@ -198,7 +198,9 @@ if __name__ == '__main__':
         else:
             mode = 'baseline'
 
+    start_t = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0
+
     if mode == 'pipeline':
-        plot_pipeline(jsonl, output, max_t)
+        plot_pipeline(jsonl, output, start_t + max_t, start_time_s=start_t)
     else:
-        plot_baseline(jsonl, output, max_t)
+        plot_baseline(jsonl, output, start_t + max_t, start_time_s=start_t)

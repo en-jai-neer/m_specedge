@@ -1272,9 +1272,9 @@ class InferenceController:
 
         # Last_fresh: always compute (needed for bonus echo in response)
         self._pipeline_last_fresh = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
-            for b in range(self._batch_size):
-                la = last_accepted[b].item()
-                self._pipeline_last_fresh[b] = self._input_ids[b, la + 1].item() if la + 1 < self._input_ids.size(1) else 0
+        for b in range(self._batch_size):
+            la = last_accepted[b].item()
+            self._pipeline_last_fresh[b] = self._input_ids[b, la + 1].item() if la + 1 < self._input_ids.size(1) else 0
 
         if _do_prof:
             torch.cuda.synchronize(self._device)
