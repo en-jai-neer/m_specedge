@@ -290,11 +290,12 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
                 request.client_idx, _ser_ms, req_size_kb, _grpc_total, spec_verified,
             )
 
-        # Include server's pipeline bonus in response for client to use
+        # Include server's pipeline gate data in response (16 bytes: [last_fresh, bonus])
         import numpy as np
         _bonus_bytes = b""
         if not request.speculative and hasattr(self, '_last_bonus_token') and request.client_idx in self._last_bonus_token:
-            _bonus_bytes = np.array([self._last_bonus_token[request.client_idx]], dtype=np.int64).tobytes()
+            _gate_data = self._last_bonus_token[request.client_idx]
+            _bonus_bytes = _gate_data if isinstance(_gate_data, bytes) else np.array([_gate_data], dtype=np.int64).tobytes()
 
         return specedge_pb2.ValidateResponse(
             selection=selection, prefill=prefill_cnt, server_e2e_ms=server_forward_ms,
@@ -703,21 +704,27 @@ class InferenceController:
                         _gf.write(f"REQ: client={req.client_idx} spec={req.speculative} tok_len={len(req.speculative_token_id)}\n")
 
                     # Pipeline gate (in inference loop — FIFO guarantees tree_0 done)
+                    # Gate token: 16 bytes = [last_fresh, bonus] from client's prediction
                     _pipe_tok = req.speculative_token_id if not req.speculative else b""
                     if _pipe_tok and len(_pipe_tok) >= 8:
                         import numpy as np
-                        _expected = int(np.frombuffer(_pipe_tok[:8], dtype=np.int64)[0])
+                        _gate_vals = np.frombuffer(_pipe_tok[:min(len(_pipe_tok), 16)], dtype=np.int64)
+                        _expected_last_fresh = int(_gate_vals[0]) if len(_gate_vals) >= 1 else -1
+                        _expected_bonus = int(_gate_vals[1]) if len(_gate_vals) >= 2 else _expected_last_fresh
                         _last = getattr(self, '_inf_last_bonus', {}).get(req.client_idx, None)
+                        # _last is now (last_fresh, bonus) tuple or -1 (invalid) or None
+                        if isinstance(_last, tuple):
+                            _match = (_expected_last_fresh == _last[0] and _expected_bonus == _last[1])
+                        else:
+                            _match = False
                         with open("/tmp/gate_debug.log", "a") as _gf:
-                            _gf.write(f"GATE CHECK: expected={_expected} last={_last}\n")
-                        if _last is None or _expected != _last:
+                            _gf.write(f"GATE CHECK: exp=({_expected_last_fresh},{_expected_bonus}) last={_last} match={_match}\n")
+                        if not _match:
                             with open("/tmp/gate_debug.log", "a") as _gf:
-                                _gf.write(f"GATE SKIP: client={req.client_idx} expected={_expected} bonus={_last}\n")
-                            # Invalidate bonus so ALL subsequent pipeline trees also skip
+                                _gf.write(f"GATE SKIP: client={req.client_idx}\n")
                             if not hasattr(self, '_inf_last_bonus'):
                                 self._inf_last_bonus = {}
-                            self._inf_last_bonus[req.client_idx] = -1  # invalid marker
-                            # Return empty result — don't process, preserve KV
+                            self._inf_last_bonus[req.client_idx] = (-1, -1)  # invalid marker
                             self._resp_queue.put((
                                 (b"", 0, 0.0, 0, 0, b"", False, b"", 0),
                                 req.client_idx,
@@ -1138,9 +1145,11 @@ class InferenceController:
                 self._inf_last_bonus = {}
             for batch_idx, client_idx in enumerate(self._client_indices):
                 if client_idx != -1:
-                    self._inf_last_bonus[client_idx.item()] = int(bonus_per_batch[batch_idx])
+                    _bonus = int(bonus_per_batch[batch_idx])
+                    _last_fresh = int(self._pipeline_last_fresh[batch_idx])
+                    self._inf_last_bonus[client_idx.item()] = (_last_fresh, _bonus)
                     with open("/tmp/gate_debug.log", "a") as _gf:
-                        _gf.write(f"BONUS SAVED: client={client_idx.item()} bonus={int(bonus_per_batch[batch_idx])}\n")
+                        _gf.write(f"BONUS SAVED: client={client_idx.item()} last_fresh={_last_fresh} bonus={_bonus}\n")
 
             # Send normal response FIRST (don't delay for speculative)
             for batch_idx, client_idx in enumerate(self._client_indices):
@@ -1152,7 +1161,7 @@ class InferenceController:
                     len(prefill_indices),
                     forward_elapsed,
                     0, 0, b"", False, b"",  # gap + spec placeholders
-                    int(bonus_per_batch[batch_idx]),  # pipeline bonus token
+                    np.array([int(self._pipeline_last_fresh[batch_idx]), int(bonus_per_batch[batch_idx])], dtype=np.int64).tobytes(),  # pipeline gate: 16 bytes [last_fresh, bonus]
                 )
                 self._resp_queue.put((resp_data, client_idx.item()))
 
@@ -1249,11 +1258,14 @@ class InferenceController:
             last_accepted_val == 0, 0, last_accepted_indices + 1
         )
 
-        # Compute bonus per batch: server's prediction at last accepted position
+        # Compute bonus + last_fresh per batch for robust pipeline gate
         self._pipeline_bonus = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
+        self._pipeline_last_fresh = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
         for b in range(self._batch_size):
             la = last_accepted[b].item()
             self._pipeline_bonus[b] = selection[b, la].item()
+            # Last accepted token = input token at position la+1 (input_ids[0] is root)
+            self._pipeline_last_fresh[b] = self._input_ids[b, la + 1].item() if la + 1 < self._input_ids.size(1) else 0
 
         if _do_prof:
             torch.cuda.synchronize(self._device)

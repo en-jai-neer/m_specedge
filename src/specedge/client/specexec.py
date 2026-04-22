@@ -2058,7 +2058,7 @@ class SpecExecClient:
         _adaptive_depth = 1    # computed pipeline depth
         _ema_accepted = None   # EMA of accepted tokens per step
         _adaptive_beam_len = self._max_beam_len  # dynamic beam length (1..5)
-        _max_adaptive_beam = int(os.environ.get("SPECEDGE_MAX_ADAPTIVE_BEAM", "5"))
+        _max_adaptive_beam = int(os.environ.get("SPECEDGE_MAX_ADAPTIVE_BEAM", "0"))  # 0=disabled (fixed beam from config)
 
         async def _build_send_spec(gate_token=None):
             """Build verify request from current tree, send, spec_accept, grow next."""
@@ -2163,23 +2163,27 @@ class SpecExecClient:
                 self._process_verify_result(result, meta)
             )
 
-            # Extract server's actual bonus from response (for gate token — 100% match)
-            _srv_bonus_bytes = result[7] if len(result) > 7 else b""
-            if _srv_bonus_bytes and len(_srv_bonus_bytes) >= 8:
-                import numpy as np
-                self._server_reported_bonus = torch.tensor(
-                    [int(np.frombuffer(_srv_bonus_bytes[:8], dtype=np.int64)[0])],
-                    device=self._device,
-                )
+            # Extract server's actual gate data from response (16 bytes: [last_fresh, bonus])
+            _srv_gate_bytes = result[7] if len(result) > 7 else b""
+            if _srv_gate_bytes and len(_srv_gate_bytes) >= 16:
+                self._server_reported_bonus = _srv_gate_bytes[:16]  # 16 bytes for gate
+            elif _srv_gate_bytes and len(_srv_gate_bytes) >= 8:
+                # Backward compat: old server sends 8 bytes (bonus only)
+                self._server_reported_bonus = _srv_gate_bytes[:8]
 
             speculation_valid = self._check_speculation(spec, actual_fresh, bonus_token)
 
             # Update accepted tokens EMA → adaptive beam length
+            # Asymmetric: shrink instantly, grow by +1
             if _ema_accepted is None:
                 _ema_accepted = float(n_accepted)
             else:
                 _ema_accepted = 0.5 * n_accepted + 0.5 * _ema_accepted
-            _adaptive_beam_len = min(_max_adaptive_beam, max(1, round(_ema_accepted)))
+            if _max_adaptive_beam > 0:
+                if n_accepted < _adaptive_beam_len:
+                    _adaptive_beam_len = max(1, n_accepted)  # instant shrink
+                elif _ema_accepted > _adaptive_beam_len + 0.5:
+                    _adaptive_beam_len = min(_max_adaptive_beam, _adaptive_beam_len + 1)  # slow grow
 
             if speculation_valid:
                 # Output fresh only (bonus deferred to next step's actual_fresh)
@@ -2283,7 +2287,14 @@ class SpecExecClient:
             child_indices = torch.where(depth1_mask)[0] + spec_prefix
             best_child = child_indices[self._tree.logprobs[child_indices].argmax()]
             spec_info["predicted_bonus"] = self._tree.tokens[best_child].clone()
-            self._last_predicted_bonus = self._tree.tokens[best_child].clone()
+            # Gate token: pack (last_fresh, bonus) for robust server gate check
+            predicted_fresh = spec_info.get("predicted_fresh")
+            last_fresh = predicted_fresh[-1].item() if predicted_fresh is not None and predicted_fresh.numel() > 0 else 0
+            bonus_val = self._tree.tokens[best_child].item()
+            import numpy as np
+            self._last_predicted_bonus = np.array(
+                [last_fresh, bonus_val], dtype=np.int64
+            ).tobytes()  # 16 bytes: [last_fresh, bonus]
         else:
             spec_info["predicted_bonus"] = None
             self._last_predicted_bonus = None
