@@ -347,6 +347,7 @@ class SpecExecClient:
         self._result_logger.log(req_summary)
 
     async def _cycle(self, req_idx: int, step_idx: int, prefill=False) -> torch.Tensor:
+        import time as _time
         gap_tokens = None
         returning_from_edge = self._returning_from_edge
         self._returning_from_edge = False
@@ -387,6 +388,10 @@ class SpecExecClient:
             self._pending_speculative = None
 
         # Grow tree (skip when returning — gap tokens are the "draft")
+        _cycle_t0 = _time.perf_counter()
+        _cycle_abs_ref = getattr(self, '_cycle_abs_ref', _cycle_t0)
+        if not hasattr(self, '_cycle_abs_ref'):
+            self._cycle_abs_ref = _cycle_t0
         if not returning_from_edge:
             with util.Timing(device=self._device, mode="sync") as draft_t:
                 draft_stats = self._grow_tree(prefill)
@@ -419,10 +424,12 @@ class SpecExecClient:
         self._pipelined_spec_verified = _spec_verified_this_step
         self._pipelined_spec_selection = _spec_selection_bytes
 
+        _abs_before_verify = (_time.perf_counter() - _cycle_abs_ref) * 1000
         with util.Timing(device=self._device, mode="sync") as target_t:
             fresh_token_ids, target_stats = await self._validate_tree(
                 req_idx, prefill, gap_tokens=gap_tokens
             )
+        _abs_after_verify = (_time.perf_counter() - _cycle_abs_ref) * 1000
 
         # Handle gap divergence: rollback prefix to accepted point
         if returning_from_edge and target_stats.get("gap_total", 0) > 0:
@@ -545,6 +552,8 @@ class SpecExecClient:
                     + (1 - self._ema_alpha) * SpecExecClient._shared_ema_accept_rate
                 )
 
+        _abs_log = (_time.perf_counter() - _cycle_abs_ref) * 1000
+        _abs_draft_start = (_cycle_t0 - _cycle_abs_ref) * 1000
         self._result_logger.log(
             {
                 "client_idx": self._client_idx,
@@ -578,6 +587,10 @@ class SpecExecClient:
                     "draft_softmax_cumul": (self._cumul_draft_softmax_sum / self._cumul_draft_softmax_cnt
                                             if self._cumul_draft_softmax_cnt > 0 else 0.0),
                     "phase": "B",
+                    "abs_draft_start": _abs_draft_start,
+                    "abs_before_verify": _abs_before_verify,
+                    "abs_after_verify": _abs_after_verify,
+                    "abs_log": _abs_log,
                 },
                 "num_accepted_tokens": target_stats["num_accepted_tokens"],
             }
@@ -2060,6 +2073,7 @@ class SpecExecClient:
         _ema_build_time = None  # EMA of _build_send_spec time (ms)
         _ema_actual_rtt = None  # EMA of actual RTT (send to receive, ms)
         _adaptive_depth = 1    # computed pipeline depth
+        _t0 = _time.perf_counter()  # absolute reference for timeline
         _ema_accepted = None   # EMA of accepted tokens per step
         _adaptive_beam_len = self._max_beam_len  # dynamic beam length (1..5)
         _max_adaptive_beam = int(os.environ.get("SPECEDGE_MAX_ADAPTIVE_BEAM", "0"))  # 0=disabled (fixed beam from config)
@@ -2071,8 +2085,9 @@ class SpecExecClient:
             task, metadata = self._build_verify_request(req_idx, pipeline_token_id=gate_token)
             _t_sent = _time.perf_counter()
             metadata["_send_time"] = _t_sent
+            metadata["_send_abs"] = (_t_sent - _t0) * 1000  # ms from t0
             metadata["_build_ms"] = (_t_sent - _bt0) * 1000
-            await asyncio.sleep(0.001)  # yield to send request
+            await asyncio.sleep(0.001)
             _skip_spec = os.environ.get("SPECEDGE_NO_SPEC", "0") == "1"
             if _skip_spec:
                 spec_info = {"predicted_fresh": torch.tensor([], device=self._device),
@@ -2096,6 +2111,7 @@ class SpecExecClient:
                     self._beam_len_override = None
                 metadata["_grow_ms"] = (_time.perf_counter() - _t_grow0) * 1000
                 self._find_predicted_bonus(spec_info)
+            metadata["_bsg_end_abs"] = (_time.perf_counter() - _t0) * 1000
             _bt_ms = (_time.perf_counter() - _bt0) * 1000
             # Update EMA of build time
             if _ema_build_time is None:
@@ -2131,6 +2147,7 @@ class SpecExecClient:
             pending.popleft()
             # Measure actual RTT (send → receive wall time)
             _recv_time = _time.perf_counter()
+            _recv_abs = (_recv_time - _t0) * 1000  # ms from t0
             _send_time = meta.get("_send_time", _recv_time)
             _actual_rtt_ms = (_recv_time - _send_time) * 1000
             if _actual_rtt_ms > 0 and _actual_rtt_ms < 10000:  # sanity
@@ -2180,6 +2197,7 @@ class SpecExecClient:
 
             # Process result
             _t_process0 = _time.perf_counter()
+            _process_start_abs = (_t_process0 - _t0) * 1000
             actual_fresh, bonus_token, n_accepted, server_e2e_ms = (
                 self._process_verify_result(result, meta)
             )
@@ -2239,6 +2257,7 @@ class SpecExecClient:
             # Send next trees
             _gate_tok = getattr(self, '_server_reported_bonus', self._last_predicted_bonus)
             _t_send0 = _time.perf_counter()
+            _send_phase_start_abs = (_t_send0 - _t0) * 1000
 
             if not eos_flag and self._prefix_tokens.numel() < max_total:
                 if speculation_valid:
@@ -2278,7 +2297,8 @@ class SpecExecClient:
                     if _fill_count > 0:
                         self._logger.info("FILL: max reached, filled=%d/%d", _fill_count, _fill_max)
 
-            # Log with detailed timing
+            # Log with detailed timing (absolute + relative)
+            _t_log_abs = (_time.perf_counter() - _t0) * 1000
             _t_send_fill_ms = (_time.perf_counter() - _t_send0) * 1000
             self._result_logger.log({
                 "client_idx": self._client_idx, "req_idx": req_idx,
@@ -2303,6 +2323,12 @@ class SpecExecClient:
                     "build_ms": meta.get("_build_ms", 0),
                     "spec_ms": meta.get("_spec_ms", 0),
                     "grow_ms": meta.get("_grow_ms", 0),
+                    "abs_recv": _recv_abs,
+                    "abs_process_start": _process_start_abs,
+                    "abs_send_start": _send_phase_start_abs,
+                    "abs_tree_sent": meta.get("_send_abs", 0),
+                    "abs_bsg_end": meta.get("_bsg_end_abs", 0),
+                    "abs_log": _t_log_abs,
                 },
                 "num_accepted_tokens": n_accepted,
             })
