@@ -269,16 +269,7 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         prefill_cnt = resp_data[1]
         server_forward_ms = resp_data[2]
 
-        # Fast path: non-pipeline (3-tuple response)
-        if len(resp_data) <= 3:
-            if _do_prof:
-                _grpc_total = (_time.perf_counter() - _grpc_t0) * 1000
-                self._logger.info("GRPC: client=%d total=%.2fms", request.client_idx, _grpc_total)
-            return specedge_pb2.ValidateResponse(
-                selection=selection, prefill=prefill_cnt, server_e2e_ms=server_forward_ms,
-            )
-
-        # Pipeline path: full unpack
+        # Full unpack (always 9-tuple now — bonus always included)
         if selection == b"" or (isinstance(selection, bytes) and len(selection) == 0):
             self._logger.info("GRPC_HANDLER: empty selection for client=%d", request.client_idx)
         gap_accepted = resp_data[3] if len(resp_data) > 3 else 0
@@ -477,6 +468,7 @@ class InferenceController:
         self._request_batches: list[specedge_pb2.ValidateRequest] = []
         self._recv_queue = recv_queue
         self._resp_queue = resp_queue
+        self._pipeline_mode = os.environ.get("SPECEDGE_PIPELINED_SERVER", "0") == "1"
 
         self._tokenizer = util.load_tokenizer(config.target_model)
 
@@ -1162,18 +1154,22 @@ class InferenceController:
                     )
                     self._resp_queue.put((resp_data, client_idx.item()))
             else:
-                # Standard: send response FIRST (low latency), then reorder KV
+                # Standard: reorder first (to get bonus), then send with bonus
+                bonus_per_batch = self._reorder_kv_cache(selection=selection)
+                import numpy as _np2
                 for batch_idx, client_idx in enumerate(self._client_indices):
                     if client_idx == -1:
                         continue
                     n = actual_n_beams_per_batch[batch_idx]
+                    _gate_bytes = _np2.array([int(self._pipeline_last_fresh[batch_idx]), int(bonus_per_batch[batch_idx])], dtype=_np2.int64).tobytes()
                     resp_data = (
                         util.encode(selection[batch_idx, :n]),
                         len(prefill_indices),
                         forward_elapsed,
+                        0, 0, b"", False, b"",
+                        _gate_bytes,
                     )
                     self._resp_queue.put((resp_data, client_idx.item()))
-                bonus_per_batch = self._reorder_kv_cache(selection=selection)
 
             if _do_prof:
                 torch.cuda.synchronize(self._device)
@@ -1274,9 +1270,8 @@ class InferenceController:
             la = last_accepted[b].item()
             self._pipeline_bonus[b] = selection[b, la].item()
 
-        # Last_fresh only needed for pipeline gate (skip for standard path)
-        if getattr(self, '_pipeline_mode', False):
-            self._pipeline_last_fresh = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
+        # Last_fresh: always compute (needed for bonus echo in response)
+        self._pipeline_last_fresh = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
             for b in range(self._batch_size):
                 la = last_accepted[b].item()
                 self._pipeline_last_fresh[b] = self._input_ids[b, la + 1].item() if la + 1 < self._input_ids.size(1) else 0
