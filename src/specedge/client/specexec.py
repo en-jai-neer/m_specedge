@@ -2069,24 +2069,32 @@ class SpecExecClient:
             nonlocal _ema_build_time, _adaptive_depth, _adaptive_beam_len
             _bt0 = _time.perf_counter()
             task, metadata = self._build_verify_request(req_idx, pipeline_token_id=gate_token)
-            metadata["_send_time"] = _time.perf_counter()
+            _t_sent = _time.perf_counter()
+            metadata["_send_time"] = _t_sent
+            metadata["_build_ms"] = (_t_sent - _bt0) * 1000
             await asyncio.sleep(0.001)  # yield to send request
             _skip_spec = os.environ.get("SPECEDGE_NO_SPEC", "0") == "1"
             if _skip_spec:
-                # No speculation — just create empty spec_info
                 spec_info = {"predicted_fresh": torch.tensor([], device=self._device),
                              "predicted_bonus": None,
                              "orig_prefix_len": self._tree.prefix_len,
                              "orig_end": self._tree.end}
+                metadata["_spec_ms"] = 0
+                metadata["_grow_ms"] = 0
             else:
+                _t_spec0 = _time.perf_counter()
                 spec_info = self._speculative_accept()
+                _t_spec1 = _time.perf_counter()
+                metadata["_spec_ms"] = (_t_spec1 - _t_spec0) * 1000
                 candidates = torch.where(
                     self._tree.status[:self._tree.end] == self._tree.CANDIDATE
                 )[0]
+                _t_grow0 = _time.perf_counter()
                 if candidates.numel() > 0:
                     self._beam_len_override = _adaptive_beam_len
                     self._grow_tree(prefill=False)
                     self._beam_len_override = None
+                metadata["_grow_ms"] = (_time.perf_counter() - _t_grow0) * 1000
                 self._find_predicted_bonus(spec_info)
             _bt_ms = (_time.perf_counter() - _bt0) * 1000
             # Update EMA of build time
@@ -2171,6 +2179,7 @@ class SpecExecClient:
                 continue
 
             # Process result
+            _t_process0 = _time.perf_counter()
             actual_fresh, bonus_token, n_accepted, server_e2e_ms = (
                 self._process_verify_result(result, meta)
             )
@@ -2178,12 +2187,13 @@ class SpecExecClient:
             # Extract server's actual gate data from response (16 bytes: [last_fresh, bonus])
             _srv_gate_bytes = result[7] if len(result) > 7 else b""
             if _srv_gate_bytes and len(_srv_gate_bytes) >= 16:
-                self._server_reported_bonus = _srv_gate_bytes[:16]  # 16 bytes for gate
+                self._server_reported_bonus = _srv_gate_bytes[:16]
             elif _srv_gate_bytes and len(_srv_gate_bytes) >= 8:
-                # Backward compat: old server sends 8 bytes (bonus only)
                 self._server_reported_bonus = _srv_gate_bytes[:8]
 
             speculation_valid = self._check_speculation(spec, actual_fresh, bonus_token)
+            _t_process1 = _time.perf_counter()
+            _process_ms = (_t_process1 - _t_process0) * 1000
 
             # Update accepted tokens EMA → adaptive beam length
             # Asymmetric: shrink instantly, grow by +1
@@ -2197,16 +2207,15 @@ class SpecExecClient:
                 elif _ema_accepted > _adaptive_beam_len + 0.5:
                     _adaptive_beam_len = min(_max_adaptive_beam, _adaptive_beam_len + 1)  # slow grow
 
+            _t_rollback_ms = 0
             if speculation_valid:
-                # Output fresh only (bonus deferred to next step's actual_fresh)
                 output_tokens = actual_fresh
             else:
-                # Output fresh + bonus, rollback, rebuild
                 output_tokens = torch.cat([actual_fresh, bonus_token], dim=0)
                 epoch += 1
+                _t_rb0 = _time.perf_counter()
                 self._rollback_speculation(spec, actual_fresh, bonus_token)
-                # Clear stale pending immediately (don't await old tree_1, tree_2, ...)
-                # Server gate will skip them anyway, responses arrive and get GC'd
+                _t_rollback_ms = (_time.perf_counter() - _t_rb0) * 1000
                 pending.clear()
 
             # Output tokens
@@ -2229,6 +2238,7 @@ class SpecExecClient:
 
             # Send next trees
             _gate_tok = getattr(self, '_server_reported_bonus', self._last_predicted_bonus)
+            _t_send0 = _time.perf_counter()
 
             if not eos_flag and self._prefix_tokens.numel() < max_total:
                 if speculation_valid:
@@ -2245,22 +2255,31 @@ class SpecExecClient:
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
 
-                # Fill pipeline:
-                # - Valid chain: no depth limit (keep going until result arrives)
-                # - After break: adaptive depth limit (conservative)
+                # Fill pipeline
                 _cur_pending = sum(1 for *_, e in pending if e == epoch)
                 _fill_max = max_pipeline if speculation_valid else min(max_pipeline, _adaptive_depth)
+                _fill_count = 0
                 while _cur_pending < _fill_max and not eos_flag and self._prefix_tokens.numel() < max_total:
-                    await asyncio.sleep(0)  # yield to receive gRPC responses
+                    await asyncio.sleep(0)
                     if pending and pending[0][0].done():
-                        break  # result arrived — go process it
+                        self._logger.info("FILL: early exit BEFORE build, filled=%d", _fill_count)
+                        break
                     task, meta, spec = await _build_send_spec(
                         gate_token=self._last_predicted_bonus
                     )
                     pending.append((task, meta, spec, epoch))
                     _cur_pending += 1
+                    _fill_count += 1
+                    await asyncio.sleep(0)
+                    if pending and pending[0][0].done():
+                        self._logger.info("FILL: early exit AFTER build, filled=%d", _fill_count)
+                        break
+                else:
+                    if _fill_count > 0:
+                        self._logger.info("FILL: max reached, filled=%d/%d", _fill_count, _fill_max)
 
-            # Log
+            # Log with detailed timing
+            _t_send_fill_ms = (_time.perf_counter() - _t_send0) * 1000
             self._result_logger.log({
                 "client_idx": self._client_idx, "req_idx": req_idx,
                 "step_idx": step_idx,
@@ -2276,6 +2295,14 @@ class SpecExecClient:
                     "ema_build_ms": _ema_build_time,
                     "ema_actual_rtt_ms": _ema_actual_rtt,
                     "ema_accepted": _ema_accepted,
+                    "actual_rtt_ms": _actual_rtt_ms,
+                    "process_ms": _process_ms,
+                    "rollback_ms": _t_rollback_ms,
+                    "send_fill_ms": _t_send_fill_ms,
+                    "fill_count": _fill_count,
+                    "build_ms": meta.get("_build_ms", 0),
+                    "spec_ms": meta.get("_spec_ms", 0),
+                    "grow_ms": meta.get("_grow_ms", 0),
                 },
                 "num_accepted_tokens": n_accepted,
             })
