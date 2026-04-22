@@ -67,7 +67,7 @@ class GrpcClientController:
             _t1 = _time.perf_counter()
             _encode_ms = (_t1 - _t0) * 1000
 
-        spec_token_encoded = encode(speculative_token_id) if speculative_token_id is not None else b""
+        spec_token_encoded = speculative_token_id if isinstance(speculative_token_id, bytes) else (encode(speculative_token_id) if speculative_token_id is not None else b"")
         request = specedge_pb2.ValidateRequest(
             client_idx=client_idx,
             req_idx=req_idx,

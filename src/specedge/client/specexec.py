@@ -1939,6 +1939,10 @@ class SpecExecClient:
 
         Returns True if tree_N+1 (built after speculation) is valid.
         """
+        # DEBUG: force always-rollback to isolate correctness bug
+        if os.environ.get("SPECEDGE_NO_SPEC", "0") == "1":
+            return False
+
         predicted_fresh = spec_info["predicted_fresh"]
         predicted_bonus = spec_info.get("predicted_bonus", None)
 
@@ -2067,15 +2071,23 @@ class SpecExecClient:
             task, metadata = self._build_verify_request(req_idx, pipeline_token_id=gate_token)
             metadata["_send_time"] = _time.perf_counter()
             await asyncio.sleep(0.001)  # yield to send request
-            spec_info = self._speculative_accept()
-            candidates = torch.where(
-                self._tree.status[:self._tree.end] == self._tree.CANDIDATE
-            )[0]
-            if candidates.numel() > 0:
-                self._beam_len_override = _adaptive_beam_len
-                self._grow_tree(prefill=False)
-                self._beam_len_override = None
-            self._find_predicted_bonus(spec_info)
+            _skip_spec = os.environ.get("SPECEDGE_NO_SPEC", "0") == "1"
+            if _skip_spec:
+                # No speculation — just create empty spec_info
+                spec_info = {"predicted_fresh": torch.tensor([], device=self._device),
+                             "predicted_bonus": None,
+                             "orig_prefix_len": self._tree.prefix_len,
+                             "orig_end": self._tree.end}
+            else:
+                spec_info = self._speculative_accept()
+                candidates = torch.where(
+                    self._tree.status[:self._tree.end] == self._tree.CANDIDATE
+                )[0]
+                if candidates.numel() > 0:
+                    self._beam_len_override = _adaptive_beam_len
+                    self._grow_tree(prefill=False)
+                    self._beam_len_override = None
+                self._find_predicted_bonus(spec_info)
             _bt_ms = (_time.perf_counter() - _bt0) * 1000
             # Update EMA of build time
             if _ema_build_time is None:

@@ -266,17 +266,27 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
 
         # Unpack response
         selection = resp_data[0]
-        if selection == b"" or (isinstance(selection, bytes) and len(selection) == 0):
-            self._logger.info("GRPC_HANDLER: empty selection for client=%d", request.client_idx)
         prefill_cnt = resp_data[1]
         server_forward_ms = resp_data[2]
+
+        # Fast path: non-pipeline (3-tuple response)
+        if len(resp_data) <= 3:
+            if _do_prof:
+                _grpc_total = (_time.perf_counter() - _grpc_t0) * 1000
+                self._logger.info("GRPC: client=%d total=%.2fms", request.client_idx, _grpc_total)
+            return specedge_pb2.ValidateResponse(
+                selection=selection, prefill=prefill_cnt, server_e2e_ms=server_forward_ms,
+            )
+
+        # Pipeline path: full unpack
+        if selection == b"" or (isinstance(selection, bytes) and len(selection) == 0):
+            self._logger.info("GRPC_HANDLER: empty selection for client=%d", request.client_idx)
         gap_accepted = resp_data[3] if len(resp_data) > 3 else 0
         gap_total = resp_data[4] if len(resp_data) > 4 else 0
         gap_corrected = resp_data[5] if len(resp_data) > 5 else b""
         spec_verified = resp_data[6] if len(resp_data) > 6 else False
         spec_selection = resp_data[7] if len(resp_data) > 7 else b""
 
-        # Save bonus token for pipeline gate (from inference's acceptance computation)
         _pipeline_bonus = resp_data[8] if len(resp_data) > 8 else None
         if _pipeline_bonus is not None and not request.speculative:
             if not hasattr(self, '_last_bonus_token'):
@@ -285,15 +295,11 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
 
         if _do_prof:
             _grpc_total = (_time.perf_counter() - _grpc_t0) * 1000
-            self._logger.info(
-                "GRPC: client=%d serialize=%.2fms req_size=%.1fKB total=%.2fms spec=%s",
-                request.client_idx, _ser_ms, req_size_kb, _grpc_total, spec_verified,
-            )
+            self._logger.info("GRPC: client=%d total=%.2fms spec=%s", request.client_idx, _grpc_total, spec_verified)
 
-        # Include server's pipeline gate data in response (16 bytes: [last_fresh, bonus])
-        import numpy as np
         _bonus_bytes = b""
         if not request.speculative and hasattr(self, '_last_bonus_token') and request.client_idx in self._last_bonus_token:
+            import numpy as np
             _gate_data = self._last_bonus_token[request.client_idx]
             _bonus_bytes = _gate_data if isinstance(_gate_data, bytes) else np.array([_gate_data], dtype=np.int64).tobytes()
 
@@ -700,31 +706,23 @@ class InferenceController:
                         self._pending_speculative_raw = raw_data
                         continue
 
-                    with open("/tmp/gate_debug.log", "a") as _gf:
-                        _gf.write(f"REQ: client={req.client_idx} spec={req.speculative} tok_len={len(req.speculative_token_id)}\n")
-
                     # Pipeline gate (in inference loop — FIFO guarantees tree_0 done)
-                    # Gate token: 16 bytes = [last_fresh, bonus] from client's prediction
                     _pipe_tok = req.speculative_token_id if not req.speculative else b""
                     if _pipe_tok and len(_pipe_tok) >= 8:
+                        self._pipeline_mode = True
                         import numpy as np
                         _gate_vals = np.frombuffer(_pipe_tok[:min(len(_pipe_tok), 16)], dtype=np.int64)
                         _expected_last_fresh = int(_gate_vals[0]) if len(_gate_vals) >= 1 else -1
                         _expected_bonus = int(_gate_vals[1]) if len(_gate_vals) >= 2 else _expected_last_fresh
                         _last = getattr(self, '_inf_last_bonus', {}).get(req.client_idx, None)
-                        # _last is now (last_fresh, bonus) tuple or -1 (invalid) or None
                         if isinstance(_last, tuple):
                             _match = (_expected_last_fresh == _last[0] and _expected_bonus == _last[1])
                         else:
                             _match = False
-                        with open("/tmp/gate_debug.log", "a") as _gf:
-                            _gf.write(f"GATE CHECK: exp=({_expected_last_fresh},{_expected_bonus}) last={_last} match={_match}\n")
                         if not _match:
-                            with open("/tmp/gate_debug.log", "a") as _gf:
-                                _gf.write(f"GATE SKIP: client={req.client_idx}\n")
                             if not hasattr(self, '_inf_last_bonus'):
                                 self._inf_last_bonus = {}
-                            self._inf_last_bonus[req.client_idx] = (-1, -1)  # invalid marker
+                            self._inf_last_bonus[req.client_idx] = (-1, -1)
                             self._resp_queue.put((
                                 (b"", 0, 0.0, 0, 0, b"", False, b"", 0),
                                 req.client_idx,
@@ -1137,33 +1135,45 @@ class InferenceController:
             _t4 = _time.perf_counter()
 
             _t5 = _time.perf_counter()
-            # Reorder KV for tree_N acceptance
-            bonus_per_batch = self._reorder_kv_cache(selection=selection)
+            _pipeline_active = getattr(self, '_pipeline_mode', False)
 
-            # Save bonus for pipeline gate (before sending response)
-            if not hasattr(self, '_inf_last_bonus'):
-                self._inf_last_bonus = {}
-            for batch_idx, client_idx in enumerate(self._client_indices):
-                if client_idx != -1:
-                    _bonus = int(bonus_per_batch[batch_idx])
-                    _last_fresh = int(self._pipeline_last_fresh[batch_idx])
-                    self._inf_last_bonus[client_idx.item()] = (_last_fresh, _bonus)
-                    with open("/tmp/gate_debug.log", "a") as _gf:
-                        _gf.write(f"BONUS SAVED: client={client_idx.item()} last_fresh={_last_fresh} bonus={_bonus}\n")
-
-            # Send normal response FIRST (don't delay for speculative)
-            for batch_idx, client_idx in enumerate(self._client_indices):
-                if client_idx == -1:
-                    continue
-                n = actual_n_beams_per_batch[batch_idx]
-                resp_data = (
-                    util.encode(selection[batch_idx, :n]),
-                    len(prefill_indices),
-                    forward_elapsed,
-                    0, 0, b"", False, b"",  # gap + spec placeholders
-                    np.array([int(self._pipeline_last_fresh[batch_idx]), int(bonus_per_batch[batch_idx])], dtype=np.int64).tobytes(),  # pipeline gate: 16 bytes [last_fresh, bonus]
-                )
-                self._resp_queue.put((resp_data, client_idx.item()))
+            if _pipeline_active:
+                # Pipeline: reorder KV first (needed for gate), then send response
+                bonus_per_batch = self._reorder_kv_cache(selection=selection)
+                if not hasattr(self, '_inf_last_bonus'):
+                    self._inf_last_bonus = {}
+                import numpy as _np
+                for batch_idx, client_idx in enumerate(self._client_indices):
+                    if client_idx != -1:
+                        _bonus = int(bonus_per_batch[batch_idx])
+                        _last_fresh = int(self._pipeline_last_fresh[batch_idx])
+                        self._inf_last_bonus[client_idx.item()] = (_last_fresh, _bonus)
+                for batch_idx, client_idx in enumerate(self._client_indices):
+                    if client_idx == -1:
+                        continue
+                    n = actual_n_beams_per_batch[batch_idx]
+                    _gate_bytes = _np.array([int(self._pipeline_last_fresh[batch_idx]), int(bonus_per_batch[batch_idx])], dtype=_np.int64).tobytes()
+                    resp_data = (
+                        util.encode(selection[batch_idx, :n]),
+                        len(prefill_indices),
+                        forward_elapsed,
+                        0, 0, b"", False, b"",
+                        _gate_bytes,
+                    )
+                    self._resp_queue.put((resp_data, client_idx.item()))
+            else:
+                # Standard: send response FIRST (low latency), then reorder KV
+                for batch_idx, client_idx in enumerate(self._client_indices):
+                    if client_idx == -1:
+                        continue
+                    n = actual_n_beams_per_batch[batch_idx]
+                    resp_data = (
+                        util.encode(selection[batch_idx, :n]),
+                        len(prefill_indices),
+                        forward_elapsed,
+                    )
+                    self._resp_queue.put((resp_data, client_idx.item()))
+                bonus_per_batch = self._reorder_kv_cache(selection=selection)
 
             if _do_prof:
                 torch.cuda.synchronize(self._device)
@@ -1258,14 +1268,18 @@ class InferenceController:
             last_accepted_val == 0, 0, last_accepted_indices + 1
         )
 
-        # Compute bonus + last_fresh per batch for robust pipeline gate
+        # Compute bonus per batch (always needed for KV reorder)
         self._pipeline_bonus = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
-        self._pipeline_last_fresh = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
         for b in range(self._batch_size):
             la = last_accepted[b].item()
             self._pipeline_bonus[b] = selection[b, la].item()
-            # Last accepted token = input token at position la+1 (input_ids[0] is root)
-            self._pipeline_last_fresh[b] = self._input_ids[b, la + 1].item() if la + 1 < self._input_ids.size(1) else 0
+
+        # Last_fresh only needed for pipeline gate (skip for standard path)
+        if getattr(self, '_pipeline_mode', False):
+            self._pipeline_last_fresh = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
+            for b in range(self._batch_size):
+                la = last_accepted[b].item()
+                self._pipeline_last_fresh[b] = self._input_ids[b, la + 1].item() if la + 1 < self._input_ids.size(1) else 0
 
         if _do_prof:
             torch.cuda.synchronize(self._device)
