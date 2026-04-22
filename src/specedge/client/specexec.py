@@ -2259,20 +2259,20 @@ class SpecExecClient:
             _t_send0 = _time.perf_counter()
             _send_phase_start_abs = (_t_send0 - _t0) * 1000
 
+            _first_tree_meta = None
             if not eos_flag and self._prefix_tokens.numel() < max_total:
                 if speculation_valid:
-                    # Pre-built tree ready → send with server's bonus as gate
                     task, meta, spec = await _build_send_spec(
                         gate_token=_gate_tok
                     )
                     pending.append((task, meta, spec, epoch))
                 else:
-                    # Rebuild fresh → send tree_N (no gate for first tree)
                     self._beam_len_override = _adaptive_beam_len
                     self._grow_tree(prefill=False)
                     self._beam_len_override = None
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
+                _first_tree_meta = meta  # save before fill overwrites
 
                 # Fill pipeline
                 _cur_pending = sum(1 for *_, e in pending if e == epoch)
@@ -2326,8 +2326,8 @@ class SpecExecClient:
                     "abs_recv": _recv_abs,
                     "abs_process_start": _process_start_abs,
                     "abs_send_start": _send_phase_start_abs,
-                    "abs_tree_sent": meta.get("_send_abs", 0),
-                    "abs_bsg_end": meta.get("_bsg_end_abs", 0),
+                    "abs_tree_sent": (_first_tree_meta or meta).get("_send_abs", 0),
+                    "abs_bsg_end": (_first_tree_meta or meta).get("_bsg_end_abs", 0),
                     "abs_log": _t_log_abs,
                 },
                 "num_accepted_tokens": n_accepted,
