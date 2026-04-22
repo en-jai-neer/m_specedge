@@ -2074,6 +2074,7 @@ class SpecExecClient:
         _ema_actual_rtt = None  # EMA of actual RTT (send to receive, ms)
         _adaptive_depth = 1    # computed pipeline depth
         _t0 = _time.perf_counter()  # absolute reference for timeline
+        _gate_skip_events = []  # [(abs_recv_ms, abs_sent_ms), ...] for timeline × marks
         _ema_accepted = None   # EMA of accepted tokens per step
         _adaptive_beam_len = self._max_beam_len  # dynamic beam length (1..5)
         _max_adaptive_beam = int(os.environ.get("SPECEDGE_MAX_ADAPTIVE_BEAM", "0"))  # 0=disabled (fixed beam from config)
@@ -2161,11 +2162,13 @@ class SpecExecClient:
 
             # Discard stale
             if task_epoch < epoch:
+                _gate_skip_events.append((_recv_abs, meta.get("_send_abs", 0)))
                 continue
 
             # Gate (empty response from server — tree_1 was skipped by server)
             if result[0].numel() == 0:
-                self._logger.info("ASYNC: gate skip, chain break")
+                _gate_skip_events.append((_recv_abs, meta.get("_send_abs", 0)))
+                self._logger.info("ASYNC: gate skip at abs=%.0f (sent=%.0f)", _recv_abs, meta.get("_send_abs", 0))
                 epoch += 1
                 # Reset tree to confirmed prefix, rebuild pipeline
                 _c = self._prefix_tokens.numel()
@@ -2329,9 +2332,11 @@ class SpecExecClient:
                     "abs_tree_sent": (_first_tree_meta or meta).get("_send_abs", 0),
                     "abs_bsg_end": (_first_tree_meta or meta).get("_bsg_end_abs", 0),
                     "abs_log": _t_log_abs,
+                    "gate_skips": _gate_skip_events.copy(),
                 },
                 "num_accepted_tokens": n_accepted,
             })
+            _gate_skip_events.clear()
             step_idx += 1
 
         # Drain remaining pending results (prevent stale requests for next query)
