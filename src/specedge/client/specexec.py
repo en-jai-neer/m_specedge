@@ -2062,6 +2062,7 @@ class SpecExecClient:
         Server gate protects KV when speculation chain breaks.
         """
         from collections import deque
+        import math
         import time as _time
 
         pending = deque()  # (task, metadata, spec_info, epoch)
@@ -2070,9 +2071,10 @@ class SpecExecClient:
         max_total = self._max_new_tokens + self._prefix_tokens.numel()
         step_idx = 1
 
+        max_pipeline = int(os.environ.get("SPECEDGE_PIPELINE_DEPTH", "20"))
         _ema_build_time = None  # EMA of _build_send_spec time (ms)
         _ema_actual_rtt = None  # EMA of actual RTT (send to receive, ms)
-        _adaptive_depth = 1    # computed pipeline depth
+        _adaptive_depth = max_pipeline  # start aggressive; done() check limits actual fill
         _t0 = _time.perf_counter()  # absolute reference for timeline
         _gate_skip_events = []  # [(abs_recv_ms, abs_sent_ms), ...] for timeline × marks
         _ema_accepted = None   # EMA of accepted tokens per step
@@ -2122,12 +2124,29 @@ class SpecExecClient:
             # Note: adaptive depth is updated in main loop using actual RTT EMA
             return task, metadata, spec_info
 
-        max_pipeline = int(os.environ.get("SPECEDGE_PIPELINE_DEPTH", "20"))
-
         # Bootstrap: fill pipeline, but stop early if a result arrives
+        _tg0 = _time.perf_counter()
         self._grow_tree(prefill=False)
+        _initial_grow_ms = (_time.perf_counter() - _tg0) * 1000
+        _abs_grow_start = (_tg0 - _t0) * 1000
         task, meta, spec = await _build_send_spec()
         pending.append((task, meta, spec, epoch))
+        self._result_logger.log({
+            "client_idx": self._client_idx, "req_idx": req_idx,
+            "step_idx": 0, "phase": "bootstrap",
+            "target": {
+                "phase": "bootstrap",
+                "abs_grow_start": _abs_grow_start,
+                "initial_grow_ms": _initial_grow_ms,
+                "abs_tree_sent": meta.get("_send_abs", 0),
+                "abs_bsg_end": meta.get("_bsg_end_abs", 0),
+                "build_ms": meta.get("_build_ms", 0),
+                "spec_ms": meta.get("_spec_ms", 0),
+                "grow_ms": meta.get("_grow_ms", 0),
+                "gate_token": False,
+            },
+        })
+        _bootstrap_count = 1
         for _ in range(min(max_pipeline, _adaptive_depth) - 1):
             await asyncio.sleep(0)  # yield to receive responses
             if pending[0][0].done():
@@ -2136,6 +2155,20 @@ class SpecExecClient:
                 gate_token=self._last_predicted_bonus
             )
             pending.append((task, meta, spec, epoch))
+            _bootstrap_count += 1
+            self._result_logger.log({
+                "client_idx": self._client_idx, "req_idx": req_idx,
+                "step_idx": 0, "phase": "bootstrap",
+                "target": {
+                    "phase": "bootstrap", "abs_tree_sent": meta.get("_send_abs", 0),
+                    "abs_bsg_end": meta.get("_bsg_end_abs", 0),
+                    "build_ms": meta.get("_build_ms", 0),
+                    "spec_ms": meta.get("_spec_ms", 0),
+                    "grow_ms": meta.get("_grow_ms", 0),
+                    "gate_token": True,
+                },
+            })
+        self._logger.info("BOOTSTRAP: sent %d trees", _bootstrap_count)
 
         # Main loop
         while self._prefix_tokens.numel() < max_total and not eos_flag:
@@ -2158,7 +2191,7 @@ class SpecExecClient:
                     _ema_actual_rtt = 0.5 * _actual_rtt_ms + 0.5 * _ema_actual_rtt
                 # Update adaptive depth using actual RTT
                 if _ema_build_time and _ema_build_time > 0:
-                    _adaptive_depth = max(1, int(_ema_actual_rtt / _ema_build_time))
+                    _adaptive_depth = max(1, math.ceil(_ema_actual_rtt / _ema_build_time))
 
             # Discard stale
             if task_epoch < epoch:
@@ -2231,6 +2264,7 @@ class SpecExecClient:
             _t_rollback_ms = 0
             if speculation_valid:
                 output_tokens = actual_fresh
+                n_accepted = actual_fresh.numel()  # no bonus in output
             else:
                 output_tokens = torch.cat([actual_fresh, bonus_token], dim=0)
                 epoch += 1
@@ -2240,12 +2274,18 @@ class SpecExecClient:
                 pending.clear()
 
             # Output tokens
+            _pre_len = self._prefix_tokens.numel()
+            _tree_plen = self._tree.prefix_len
+            self._logger.info("OUTPUT: pre_prefix=%d tree_prefix=%d output_len=%d valid=%s n_accepted=%d",
+                              _pre_len, _tree_plen, output_tokens.numel(), speculation_valid, n_accepted)
+            if output_tokens.numel() > 0:
+                self._logger.info("OUTPUT_TOKENS: first=%d last=%d", output_tokens[0].item(), output_tokens[-1].item())
             self._prefix_tokens = torch.cat(
                 [self._prefix_tokens, output_tokens.unsqueeze(0)], dim=-1
             )
-            # Sync tree.prefix_len
+            # Sync tree.prefix_len — only when tree is BEHIND prefix (not in pipeline chain)
             _c = self._prefix_tokens.numel()
-            if self._tree.prefix_len != _c and _c <= self._tree.end:
+            if self._tree.prefix_len < _c and _c <= self._tree.end:
                 self._tree.prefix_len = _c
 
             # EOS check
@@ -2257,34 +2297,32 @@ class SpecExecClient:
                     self._prefix_tokens = self._prefix_tokens[:, :-trim]
                 eos_flag = True
 
-            # Send next trees
-            _gate_tok = getattr(self, '_server_reported_bonus', self._last_predicted_bonus)
+            # Send next trees — always use chain-end prediction (server is ahead of client)
+            _gate_tok = self._last_predicted_bonus
             _t_send0 = _time.perf_counter()
             _send_phase_start_abs = (_t_send0 - _t0) * 1000
 
             _first_tree_meta = None
+            _fill_count = 0
             if not eos_flag and self._prefix_tokens.numel() < max_total:
-                if speculation_valid:
-                    task, meta, spec = await _build_send_spec(
-                        gate_token=_gate_tok
-                    )
-                    pending.append((task, meta, spec, epoch))
-                else:
+                if not speculation_valid:
+                    # Break: grow fresh tree from confirmed prefix
                     self._beam_len_override = _adaptive_beam_len
                     self._grow_tree(prefill=False)
                     self._beam_len_override = None
-                    task, meta, spec = await _build_send_spec()
-                    pending.append((task, meta, spec, epoch))
-                _first_tree_meta = meta  # save before fill overwrites
 
-                # Fill pipeline
+                # Send first tree: server-reported gate (accurate) or no gate (after break fresh)
+                _gate = _gate_tok if speculation_valid else None
+                task, meta, spec = await _build_send_spec(gate_token=_gate)
+                pending.append((task, meta, spec, epoch))
+                _first_tree_meta = meta
+
+                # Fill speculation chain to target depth (all trees use predicted gate)
                 _cur_pending = sum(1 for *_, e in pending if e == epoch)
-                _fill_max = max_pipeline if speculation_valid else min(max_pipeline, _adaptive_depth)
-                _fill_count = 0
-                while _cur_pending < _fill_max and not eos_flag and self._prefix_tokens.numel() < max_total:
+                _depth_target = min(max_pipeline, _adaptive_depth)
+                while _cur_pending < _depth_target and not eos_flag and self._prefix_tokens.numel() < max_total:
                     await asyncio.sleep(0)
                     if pending and pending[0][0].done():
-                        self._logger.info("FILL: early exit BEFORE build, filled=%d", _fill_count)
                         break
                     task, meta, spec = await _build_send_spec(
                         gate_token=self._last_predicted_bonus
@@ -2294,11 +2332,7 @@ class SpecExecClient:
                     _fill_count += 1
                     await asyncio.sleep(0)
                     if pending and pending[0][0].done():
-                        self._logger.info("FILL: early exit AFTER build, filled=%d", _fill_count)
                         break
-                else:
-                    if _fill_count > 0:
-                        self._logger.info("FILL: max reached, filled=%d/%d", _fill_count, _fill_max)
 
             # Log with detailed timing (absolute + relative)
             _t_log_abs = (_time.perf_counter() - _t0) * 1000
