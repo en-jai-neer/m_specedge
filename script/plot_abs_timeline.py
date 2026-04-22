@@ -83,6 +83,13 @@ def plot_pipeline(jsonl_path, output_path, max_time_s=5.0, net_latency_ms=50, st
             ax.plot([result_t, result_t], [y_srv + bh, y_edge - bh/2],
                     color='#2196F3', linewidth=1, linestyle=':', alpha=0.4)
 
+        # Gate skip × marks at recv time
+        gate_skips = t.get('gate_skips', [])
+        for gs_recv, gs_sent in gate_skips:
+            gs_r = gs_recv / 1000
+            if start_time_s - 0.1 < gs_r < max_time_s + 0.1:
+                ax.plot(gs_r, y_srv + bh/2, 'x', color='#C62828', markersize=8, markeredgewidth=2, zorder=5)
+
         # Marker
         if valid:
             ax.plot(log_t, y_edge + bh/2 + 0.08, '^', color='#2E7D32', markersize=7, zorder=5)
