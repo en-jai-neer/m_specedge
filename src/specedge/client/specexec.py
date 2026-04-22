@@ -2090,9 +2090,12 @@ class SpecExecClient:
             metadata["_send_time"] = _t_sent
             metadata["_send_abs"] = (_t_sent - _t0) * 1000  # ms from t0
             metadata["_build_ms"] = (_t_sent - _bt0) * 1000
-            await asyncio.sleep(0.001)
+
+            # Yield after send — if a result arrived, skip spec+grow (save 50ms)
+            await asyncio.sleep(0)
             _skip_spec = os.environ.get("SPECEDGE_NO_SPEC", "0") == "1"
-            if _skip_spec:
+            _early_exit = (pending and pending[0][0].done())
+            if _skip_spec or _early_exit:
                 spec_info = {"predicted_fresh": torch.tensor([], device=self._device),
                              "predicted_bonus": None,
                              "orig_prefix_len": self._tree.prefix_len,

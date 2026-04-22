@@ -137,11 +137,11 @@ def plot_pipeline(jsonl_path, output_path, max_time_s=5.0, net_latency_ms=50, st
             if start_time_s - 0.1 < gs_t < max_time_s + 0.1:
                 ax.plot(gs_t, y_srv + bh/2, 'x', color='#C62828', markersize=8, markeredgewidth=2, zorder=5)
 
-        # Marker
+        # Marker at recv time (when result was actually received)
         if valid:
-            ax.plot(log_t, y_edge + bh/2 + 0.08, '^', color='#2E7D32', markersize=7, zorder=5)
+            ax.plot(recv, y_edge + bh/2 + 0.08, '^', color='#2E7D32', markersize=7, zorder=5)
         else:
-            ax.plot(log_t, y_edge + bh/2 + 0.08, 'v', color='#D32F2F', markersize=7, zorder=5)
+            ax.plot(recv, y_edge + bh/2 + 0.08, 'v', color='#D32F2F', markersize=7, zorder=5)
 
     ax.set_xlim(start_time_s - 0.05, max_time_s)
     ax.set_ylim(-0.5, 1.8)
@@ -198,9 +198,9 @@ def plot_baseline(jsonl_path, output_path, max_time_s=5.0, net_latency_ms=50, st
             color = '#AB47BC' if prev_proactive else '#4CAF50'
             ax.barh(y_edge, draft_e2e, left=draft_start, height=bh, color=color, edgecolor='none', alpha=0.8)
 
-        # Edge: proactive (during RTT wait, after verify sent)
+        # Edge: proactive (during RTT wait, starts right after verify sent)
         if proactive_draft > 0.001:
-            pro_start = after_verify
+            pro_start = before_verify  # before_verify = right after draft, just before gRPC send
             ax.barh(y_edge, proactive_draft, left=pro_start, height=bh, color='#AB47BC', edgecolor='none', alpha=0.6)
 
         # Server: net → verify → net
