@@ -31,17 +31,17 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         self._all_sync = asyncio.Condition()
 
         self._shutdown_event = shutdown_event
-        self._resp_queue_task = None
 
         self._recv_queue = mp.Queue()
-        self._resp_queue = mp.Queue()
+        # Use pipe for response dispatch — recv() blocks until data, <1ms dispatch (vs Queue 7-8ms)
+        self._resp_recv, self._resp_send = mp.Pipe(duplex=False)
 
         self._resp_futures = defaultdict(deque)  # per-key FIFO queue of futures
         self._resp_lock = threading.Lock()
         self._client_locks = defaultdict(asyncio.Lock)  # serialize per-client requests
 
-        self._resp_queue_task = self._loop.create_task(self._init_resp_queue_loop())
         self._init_inference_loop()
+        self._resp_pipe_task = self._loop.create_task(self._resp_pipe_loop())
 
         # Start TCP server alongside gRPC (port = gRPC port + 1)
         self._tcp_server = None
@@ -186,40 +186,30 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         except Exception as e:
             self._logger.error("Failed to start TCP server: %s", e)
 
-    async def _init_resp_queue_loop(self):
-        self._logger.debug("Starting response queue loop")
+    async def _resp_pipe_loop(self):
+        """Read responses from inference process via pipe. Blocks until data — no polling."""
+        self._logger.debug("Starting response pipe loop")
         while True:
             try:
                 if self._shutdown_event and self._shutdown_event.is_set():
-                    self._logger.info("Response queue loop shutting down...")
                     break
-
-                try:
-                    raw_data, client_idx = await self._loop.run_in_executor(
-                        None, self._resp_queue.get, True, 0.01  # block=True, timeout=10ms
-                    )
-                except queue.Empty:
-                    continue
-
+                # recv() blocks until data arrives — no timeout, no polling
+                raw_data, client_idx = await self._loop.run_in_executor(
+                    None, self._resp_recv.recv
+                )
                 if raw_data is None and client_idx == -1:
-                    self._logger.info(
-                        "Received shutdown sentinel, stopping response queue loop"
-                    )
+                    self._logger.info("Received shutdown sentinel via pipe")
                     break
-
                 with self._resp_lock:
-                    # Check if this is a gate empty response
-                    _is_empty = isinstance(raw_data, tuple) and len(raw_data) > 0 and raw_data[0] == b""
-                    if _is_empty:
-                        self._logger.info("RESP_LOOP: gate empty for client=%s, futures_len=%d",
-                                         client_idx, len(self._resp_futures.get(client_idx, [])))
-                    # client_idx can be int (normal) or tuple (client_idx, "spec") for speculative
                     if client_idx in self._resp_futures and self._resp_futures[client_idx]:
                         self._resp_futures[client_idx].popleft().set_result(raw_data)
                     else:
-                        self._logger.error("Client index %s not found in futures (queue empty)", client_idx)
+                        self._logger.error("Client index %s not found in futures", client_idx)
+            except EOFError:
+                self._logger.info("Response pipe closed")
+                break
             except Exception as e:
-                self._logger.error("Error processing response: %s", e)
+                self._logger.error("Error in _resp_pipe_loop: %s", e)
                 if self._shutdown_event and self._shutdown_event.is_set():
                     break
 
@@ -239,39 +229,37 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         import time as _time
         _do_prof = os.environ.get("SPECEDGE_PROFILE", "0") == "1"
         _grpc_t0 = _time.perf_counter()
-        # Use different future key for speculative requests to avoid conflict
         future_key = (request.client_idx, "spec") if request.speculative else request.client_idx
-        self._logger.info("Received request: %s (spec=%s)", request.client_idx, request.speculative)
 
         fut = asyncio.Future()
-
         with self._resp_lock:
             self._resp_futures[future_key].append(fut)
 
+        _t_pre_sleep = _time.perf_counter()
         if self._additional_latency_ms > 0:
-            await asyncio.sleep(self._additional_latency_ms / 1000)  # send delay
+            await asyncio.sleep(self._additional_latency_ms / 1000)
+        _t_post_sleep = _time.perf_counter()
 
-        if _do_prof:
-            _ser_t = _time.perf_counter()
         serialized = request.SerializeToString()
-        if _do_prof:
-            _ser_ms = (_time.perf_counter() - _ser_t) * 1000
-            req_size_kb = len(serialized) / 1024
+        _t_serialized = _time.perf_counter()
 
         self._recv_queue.put(serialized)
+        _t_queued = _time.perf_counter()
+
         resp_data = await asyncio.wait_for(fut, timeout=5.0)
+        _t_got_resp = _time.perf_counter()
 
         if self._additional_latency_ms > 0:
-            await asyncio.sleep(self._additional_latency_ms / 1000)  # recv delay
+            await asyncio.sleep(self._additional_latency_ms / 1000)
+        _t_post_recv_sleep = _time.perf_counter()
 
         # Unpack response
         selection = resp_data[0]
         prefill_cnt = resp_data[1]
         server_forward_ms = resp_data[2]
 
-        # Full unpack (always 9-tuple now — bonus always included)
         if selection == b"" or (isinstance(selection, bytes) and len(selection) == 0):
-            self._logger.info("GRPC_HANDLER: empty selection for client=%d", request.client_idx)
+            pass  # gate empty
         gap_accepted = resp_data[3] if len(resp_data) > 3 else 0
         gap_total = resp_data[4] if len(resp_data) > 4 else 0
         gap_corrected = resp_data[5] if len(resp_data) > 5 else b""
@@ -284,15 +272,23 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
                 self._last_bonus_token = {}
             self._last_bonus_token[request.client_idx] = _pipeline_bonus
 
-        if _do_prof:
-            _grpc_total = (_time.perf_counter() - _grpc_t0) * 1000
-            self._logger.info("GRPC: client=%d total=%.2fms spec=%s", request.client_idx, _grpc_total, spec_verified)
-
         _bonus_bytes = b""
         if not request.speculative and hasattr(self, '_last_bonus_token') and request.client_idx in self._last_bonus_token:
             import numpy as np
             _gate_data = self._last_bonus_token[request.client_idx]
             _bonus_bytes = _gate_data if isinstance(_gate_data, bytes) else np.array([_gate_data], dtype=np.int64).tobytes()
+
+        _t_pre_return = _time.perf_counter()
+
+        # Log handler timing to file (gRPC handler logging + stderr both unreliable with srun)
+        with open("/tmp/handler_timing.log", "a") as _hf:
+            _hf.write(
+                f"HANDLER: sleep_send={(_t_post_sleep - _t_pre_sleep)*1000:.1f} ser={(_t_serialized - _t_post_sleep)*1000:.1f}"
+                f" queue={(_t_queued - _t_serialized)*1000:.1f} await_inf={(_t_got_resp - _t_queued)*1000:.1f}"
+                f" sleep_recv={(_t_post_recv_sleep - _t_got_resp)*1000:.1f} unpack={(_t_pre_return - _t_post_recv_sleep)*1000:.1f}"
+                f" total={(_t_pre_return - _grpc_t0)*1000:.1f}ms\n"
+            )
+            _hf.flush()
 
         return specedge_pb2.ValidateResponse(
             selection=selection, prefill=prefill_cnt, server_e2e_ms=server_forward_ms,
@@ -306,7 +302,7 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
             args=(
                 self._num_clients,
                 self._recv_queue,
-                self._resp_queue,
+                self._resp_send,  # pipe send end
             ),
             daemon=False,
         )
@@ -337,27 +333,30 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
                     self._logger.error("Inference process still alive, killing...")
                     self._inference_process.kill()
 
-        # Send sentinel to response queue to stop the loop
+        # Send sentinel to response pipe to stop the loop
         try:
-            self._resp_queue.put((None, -1))
+            self._resp_send.send((None, -1))
         except Exception as e:
-            self._logger.error(f"Error sending sentinel to response queue: {e}")
+            self._logger.error(f"Error sending sentinel to response pipe: {e}")
 
-        # Wait for response queue task to complete
-        if self._resp_queue_task and not self._resp_queue_task.done():
-            self._logger.info("Waiting for response queue task to complete...")
+        # Wait for response pipe task to complete
+        if self._resp_pipe_task and not self._resp_pipe_task.done():
+            self._logger.info("Waiting for response pipe task to complete...")
             try:
-                await asyncio.wait_for(self._resp_queue_task, timeout=2.0)
+                await asyncio.wait_for(self._resp_pipe_task, timeout=2.0)
             except asyncio.TimeoutError:
-                self._logger.warning("Response queue task did not complete in time")
-                self._resp_queue_task.cancel()
+                self._logger.warning("Response pipe task did not complete in time")
+                self._resp_pipe_task.cancel()
 
-        # Close queues
+        # Close pipe + queue
+        try:
+            self._resp_recv.close()
+            self._resp_send.close()
+        except Exception:
+            pass
         try:
             self._recv_queue.close()
-            self._resp_queue.close()
             self._recv_queue.join_thread()
-            self._resp_queue.join_thread()
         except Exception as e:
             self._logger.exception("Error closing queue %s", e)
 
@@ -442,7 +441,7 @@ class InferenceController:
         self,
         num_clients: int,
         recv_queue: mp.Queue,
-        resp_queue: mp.Queue,
+        resp_pipe,  # mp.Connection (send end) or mp.Queue — uses .send() or .put()
     ) -> None:
         self._logger = log.get_logger()
         self._result_logger = log.get_result_logger()
@@ -467,7 +466,7 @@ class InferenceController:
 
         self._request_batches: list[specedge_pb2.ValidateRequest] = []
         self._recv_queue = recv_queue
-        self._resp_queue = resp_queue
+        self._resp_pipe = resp_pipe
         self._pipeline_mode = os.environ.get("SPECEDGE_PIPELINED_SERVER", "0") == "1"
 
         self._tokenizer = util.load_tokenizer(config.target_model)
@@ -691,10 +690,11 @@ class InferenceController:
                         return
 
                     import time as _time_loop
-                    _tree_recv_t = _time_loop.perf_counter()
+                    _tree_dequeue_t = _time_loop.perf_counter()  # when inference thread picks up from queue
 
                     req = specedge_pb2.ValidateRequest()
                     req.ParseFromString(raw_data)
+                    _tree_parsed_t = _time_loop.perf_counter()  # after protobuf parse
 
                     if req.speculative:
                         self._pending_speculative_raw = raw_data
@@ -714,7 +714,7 @@ class InferenceController:
                         # Fast reject: chain already broken
                         if getattr(self, '_chain_broken', {}).get(req.client_idx, False):
                             self._result_logger.log({"tree": {"action": "chain_reject", "client": req.client_idx, "n_input": _n_input}})
-                            self._resp_queue.put(((b"",0,0.0,0,0,b"",False,b"",0), req.client_idx))
+                            self._resp_pipe.send(((b"",0,0.0,0,0,b"",False,b"",0), req.client_idx))
                             continue
                         import numpy as np
                         _gate_vals = np.frombuffer(_pipe_tok[:min(len(_pipe_tok), 16)], dtype=np.int64)
@@ -726,11 +726,17 @@ class InferenceController:
                             if hasattr(self, '_chain_broken'):
                                 self._chain_broken[req.client_idx] = True
                             self._result_logger.log({"tree": {"action": "gate_reject", "client": req.client_idx, "expected": _expected_bonus, "actual": _actual_bonus, "n_input": _n_input}})
-                            self._resp_queue.put(((b"",0,0.0,0,0,b"",False,b"",0), req.client_idx))
+                            self._resp_pipe.send(((b"",0,0.0,0,0,b"",False,b"",0), req.client_idx))
                             continue
 
                     # Tree accepted for verify
-                    self._result_logger.log({"tree": {"action": "accept", "client": req.client_idx, "has_gate": _has_gate, "n_input": _n_input}})
+                    _tree_accept_t = _time_loop.perf_counter()
+                    self._result_logger.log({"tree": {
+                        "action": "accept", "client": req.client_idx,
+                        "has_gate": _has_gate, "n_input": _n_input,
+                        "parse_ms": (_tree_parsed_t - _tree_dequeue_t) * 1000,
+                        "gate_ms": (_tree_accept_t - _tree_parsed_t) * 1000,
+                    }})
                     self._request_batches.append(req)
 
                 if len(self._request_batches) == 0:
@@ -740,11 +746,24 @@ class InferenceController:
 
                 self._client_indices.fill_(-1)
 
+                _t_pre_inf = _time_loop.perf_counter()
                 with util.Timing(device=self._device, mode="sync") as inference_t:
                     forward_t, prefill_indices = self._inference(
                         self._request_batches[-self._batch_size :]
                     )
+                _t_post_inf = _time_loop.perf_counter()
                 self._request_batches = self._request_batches[: -self._batch_size]
+
+                # Detailed timing log to file
+                _inf_detail = (
+                    f"INF_DETAIL: dequeue_to_batch={(_tree_accept_t - _tree_dequeue_t)*1000:.1f}ms "
+                    f"forward={forward_t:.1f}ms e2e={inference_t.elapsed:.1f}ms "
+                    f"inf_wall={(_t_post_inf - _t_pre_inf)*1000:.1f}ms "
+                    f"dequeue_to_inf_end={(_t_post_inf - _tree_dequeue_t)*1000:.1f}ms"
+                )
+                with open("/tmp/inf_timing.log", "a") as _hf:
+                    _hf.write(_inf_detail + "\n")
+                    _hf.flush()
 
                 self._result_logger.log(
                     {
@@ -1096,7 +1115,7 @@ class InferenceController:
                     util.encode(dummy_sel), len(prefill_indices), 0.0,
                     n_accepted, n_gap, corrected_bytes,
                 )
-                self._resp_queue.put((resp_data, client_idx))
+                self._resp_pipe.send((resp_data, client_idx))
                 self._logger.info(
                     "Gap-only: client=%d, saved KV 0:%d, skipped tree forward",
                     client_idx, kv_end,
@@ -1173,15 +1192,23 @@ class InferenceController:
                         0, 0, b"", False, b"",
                         _gate_bytes,
                     )
-                    self._resp_queue.put((resp_data, client_idx.item()))
+                    self._resp_pipe.send((resp_data, client_idx.item()))
+                _t_resp_put = _time.perf_counter()
                 # Step 3: reorder KV cache AFTER response sent (expensive gather+copy)
-                _t_resp_sent = _time.perf_counter()
                 self._finish_reorder(_last_accepted)
                 _t_reorder_done = _time.perf_counter()
-                import sys
-                print(f"PIPE_TIMING: accept={(_t_accept1 - _t_accept0)*1000:.1f}ms resp_send={(_t_resp_sent - _t_accept1)*1000:.1f}ms reorder={(_t_reorder_done - _t_resp_sent)*1000:.1f}ms", file=sys.stderr, flush=True)
+                with open("/tmp/inf_timing.log", "a") as _hf:
+                    _hf.write(
+                        f"PIPE_RESP: accept={(_t_accept1 - _t_accept0)*1000:.1f}ms "
+                        f"gate_bonus={(_t_resp_put - _t_accept1)*1000:.1f}ms "
+                        f"resp_put={(_t_resp_put - _t5)*1000:.1f}ms "
+                        f"reorder={(_t_reorder_done - _t_resp_put)*1000:.1f}ms "
+                        f"total_post_fwd={(_t_reorder_done - _t5)*1000:.1f}ms\n"
+                    )
+                    _hf.flush()
             else:
                 # Standard: send response FIRST (low latency), then reorder KV
+                _t_bl_resp0 = _time.perf_counter()
                 for batch_idx, client_idx in enumerate(self._client_indices):
                     if client_idx == -1:
                         continue
@@ -1191,8 +1218,19 @@ class InferenceController:
                         len(prefill_indices),
                         forward_elapsed,
                     )
-                    self._resp_queue.put((resp_data, client_idx.item()))
+                    self._resp_pipe.send((resp_data, client_idx.item()))
+                _t_bl_resp1 = _time.perf_counter()
                 bonus_per_batch = self._reorder_kv_cache(selection=selection)
+                _t_bl_reorder1 = _time.perf_counter()
+                try:
+                    with open("/tmp/inf_timing.log", "a") as _hf:
+                        _hf.write(
+                            f"BL_RESP: resp_put={(_t_bl_resp1 - _t_bl_resp0)*1000:.1f}ms "
+                            f"reorder={(_t_bl_reorder1 - _t_bl_resp1)*1000:.1f}ms "
+                            f"total_post_fwd={(_t_bl_reorder1 - _t5)*1000:.1f}ms\n"
+                        )
+                except Exception as _e:
+                    import sys; print(f"BL_RESP LOG ERROR: {_e}", file=sys.stderr, flush=True)
 
             if _do_prof:
                 torch.cuda.synchronize(self._device)
@@ -1221,7 +1259,7 @@ class InferenceController:
                             spec_sel, 0, 0.0, 0, 0, b"",
                             spec_verified, spec_sel,
                         )
-                        self._resp_queue.put((spec_resp, (spec_req.client_idx, "spec")))
+                        self._resp_pipe.send((spec_resp, (spec_req.client_idx, "spec")))
             except Exception:
                 pass
 
@@ -1463,7 +1501,7 @@ class InferenceController:
 def _init_inference(
     num_clients: int,
     recv_queue: mp.Queue,
-    resp_queue: mp.Queue,
+    resp_pipe,  # mp.Connection (send end)
 ):
     # Configure logging in child process
     from config import SpecEdgeBatchServerConfig as config
@@ -1474,7 +1512,7 @@ def _init_inference(
     log.configure_logging(log_config)
 
     try:
-        controller = InferenceController(num_clients, recv_queue, resp_queue)
+        controller = InferenceController(num_clients, recv_queue, resp_pipe)
         controller.loop()
     except KeyboardInterrupt:
         # Gracefully exit without printing traceback
