@@ -1799,21 +1799,42 @@ class SpecExecClient:
             "orig_end": self._tree.end,
         }
 
-        # Send to server
-        task = asyncio.create_task(
-            self._validator.request(
-                client_idx=self._client_idx,
-                req_idx=req_idx,
-                input_ids=input_ids,
-                position_ids=position_ids,
-                cache_seq_indices=cache_seq_indices,
-                attention_mask=attention_mask,
-                parent_indices=target_parent_indices,
-                prefill=False,
-                prefix=None,
-                speculative_token_id=pipeline_token_id,
-            )
+        # Encode + build protobuf synchronously
+        proto_request = self._validator.build_request(
+            client_idx=self._client_idx,
+            req_idx=req_idx,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            cache_seq_indices=cache_seq_indices,
+            attention_mask=attention_mask,
+            parent_indices=target_parent_indices,
+            prefill=False,
+            prefix=None,
+            speculative_token_id=pipeline_token_id,
         )
+
+        # Initiate gRPC call NOW (request goes on wire immediately, no await needed)
+        call = self._validator.initiate_request(proto_request)
+
+        # Task only awaits the response + decodes
+        _n_input = input_ids.size(-1)
+        async def _await_and_decode():
+            resp = await call
+            gap_corrected = None
+            if resp.gap_total > 0 and resp.gap_corrected_id:
+                from specedge.network.grpc import decode
+                gap_corrected = decode(resp.gap_corrected_id, device=self._device, dtype=torch.long, shape=1)
+            if resp.gap_total > 0:
+                sel = torch.zeros(_n_input, dtype=torch.long, device=self._device)
+            elif not resp.selection:
+                sel = torch.tensor([], dtype=torch.long, device=self._device)
+            else:
+                from specedge.network.grpc import decode
+                sel = decode(resp.selection, device=self._device, dtype=torch.long, shape=_n_input)
+            return (sel, resp.prefill, resp.server_e2e_ms, resp.gap_accepted,
+                    resp.gap_total, gap_corrected, resp.speculative_verified, resp.speculative_selection)
+
+        task = asyncio.create_task(_await_and_decode())
 
         return task, metadata
 
@@ -2310,15 +2331,24 @@ class SpecExecClient:
             if not eos_flag and self._prefix_tokens.numel() < max_total:
                 if not speculation_valid:
                     # Break: grow fresh tree from confirmed prefix
+                    _t_grow_fresh0 = _time.perf_counter()
                     self._beam_len_override = _adaptive_beam_len
                     self._grow_tree(prefill=False)
                     self._beam_len_override = None
+                    _grow_fresh_ms = (_time.perf_counter() - _t_grow_fresh0) * 1000
+                    self._logger.info("BREAK_TIMING: recv_abs=%.0f rollback=%.1fms grow_fresh=%.1fms total_before_send=%.1fms",
+                                      _recv_abs, _t_rollback_ms, _grow_fresh_ms,
+                                      (_time.perf_counter() - _recv_time) * 1000)
 
                 # Send first tree: server-reported gate (accurate) or no gate (after break fresh)
                 _gate = _gate_tok if speculation_valid else None
                 task, meta, spec = await _build_send_spec(gate_token=_gate)
                 pending.append((task, meta, spec, epoch))
                 _first_tree_meta = meta
+                if not speculation_valid:
+                    self._logger.info("BREAK_SENT: fresh_tree_abs=%.0f (%.1fms after recv)",
+                                      (_time.perf_counter() - _t0) * 1000,
+                                      (_time.perf_counter() - _recv_time) * 1000)
 
                 # Fill speculation chain to target depth (all trees use predicted gate)
                 _cur_pending = sum(1 for *_, e in pending if e == epoch)
