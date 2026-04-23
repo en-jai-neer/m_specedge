@@ -1,5 +1,67 @@
 # Pipelined Verification: Async Speculative Verify
 
+## Latest Results (v26, 2026-04-23)
+
+### 1q GSM8K, +100ms RTT (additional_latency_ms=50), Qwen3-1.7B→14B
+
+| Config | tok/s | vs BL beam=3 |
+|---|---|---|
+| Baseline beam=3 | 21.3 | — |
+| Baseline beam=8 (proactive) | 28.6 | +34% |
+| Baseline beam=12 (proactive) | 27.9 | +31% |
+| **Pipeline beam=3 (executor)** | **33.0** | **+55%** |
+
+Pipeline이 best baseline (beam=8 proactive) 대비 **+15% 더 빠름**.
+
+### 32q GSM8K, +100ms RTT (additional_latency_ms=50), Qwen3-1.7B→14B
+
+| Config | Tokens | Wall (s) | tok/s | vs BL beam=8 |
+|---|---|---|---|---|
+| Baseline beam=8 (proactive) | 8634 | 294.2 | 29.4 | — |
+| **Pipeline beam=3 (executor)** | **8336** | **247.3** | **33.7** | **+15%** |
+
+32q에서도 +15% 유지. Pipeline 78% valid chain rate, TimeoutError 없이 안정 완료.
+
+### Key Optimizations (cumulative)
+
+| Fix | tok/s | Delta |
+|---|---|---|
+| Initial pipeline | ~24 | — |
+| + `initiate_request` (send path fix) | 28.1 | +17% |
+| + `mp.Pipe` (response dispatch fix) | 28-30 | +3% |
+| + response-before-reorder | ~30 | +2% |
+| **+ `run_in_executor(grow_tree)` (return path fix)** | **33.0** | **+10%** |
+
+### Timeline Comparison
+
+**Baseline beam=3** — edge가 서버 응답 기다리며 idle:
+
+![BL beam=3](timeline_v26_bl_beam3.png)
+
+**Baseline beam=8** — proactive가 idle을 일부 채움:
+
+![BL beam=8](timeline_v26_bl_beam8.png)
+
+**Baseline beam=12** — proactive 더 깊지만 수확 체감:
+
+![BL beam=12](timeline_v26_bl_beam12.png)
+
+**Pipeline beam=3** — edge가 거의 쉬지 않고 연속 tree build:
+
+![Pipeline executor](timeline_v26_pipe_executor.png)
+
+### Return Path Fix: `run_in_executor(grow_tree)`
+
+**Problem**: `grow_tree` (~50ms GPU blocking) 동안 asyncio event loop이 멈춰서 gRPC 응답 콜백이 처리 안 됨. `task.done()`이 실제 응답 도착보다 1 tree 늦게 True가 됨.
+
+**Fix**: `await loop.run_in_executor(None, self._grow_tree, False)` — grow_tree를 thread pool에서 실행. CUDA 커널 실행 중 GIL이 release되므로 event loop thread가 gRPC 응답을 처리 가능.
+
+**Safety**: `_await_and_decode`는 `self._tree`를 접근하지 않음 (protobuf response만 decode). grow_tree와 data race 없음.
+
+**Result**: 응답 감지가 1 tree 빨라짐 → fill loop에서 불필요한 tree build 1회 절약 → +10% throughput.
+
+---
+
 ## 개념
 
 Proactive가 tree를 빌드하는 동안, 중간 결과를 서버에 미리 보내서 RTT 1회 절약.
@@ -9,7 +71,7 @@ Proactive가 tree를 빌드하는 동안, 중간 결과를 서버에 미리 보�
 제안:   send tree_N → [server verify_N | proactive → send spec] → recv_N + recv_spec → postprocess
 ```
 
-## 구현 상태
+## 구현 상태 (초기 single-tree speculative)
 
 | Component | Status |
 |---|---|
@@ -19,10 +81,10 @@ Proactive가 tree를 빌드하는 동안, 중간 결과를 서버에 미리 보�
 | Server: speculative forward | Done |
 | Client: latency guard (0ms skip) | Done |
 | Client: non-blocking result check | Done |
-| **Server: response ordering** | **TODO** |
-| **Client: result consumption** | **TODO** |
+| Server: response ordering | Done |
+| Client: result consumption | Done |
 
-## 결과
+## 초기 결과 (single-tree speculative)
 
 | Latency | Baseline | Pipelined | Diff | Notes |
 |---|---|---|---|---|
