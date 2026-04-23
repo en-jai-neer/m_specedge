@@ -2134,7 +2134,11 @@ class SpecExecClient:
                 _t_grow0 = _time.perf_counter()
                 if candidates.numel() > 0:
                     self._beam_len_override = _adaptive_beam_len
-                    self._grow_tree(prefill=False)
+                    # Run grow_tree in executor so event loop stays responsive
+                    # during GPU-heavy draft forward passes (GIL released by CUDA).
+                    # This lets gRPC response callbacks fire → task.done() updates.
+                    _loop = asyncio.get_event_loop()
+                    await _loop.run_in_executor(None, self._grow_tree, False)
                     self._beam_len_override = None
                 metadata["_grow_ms"] = (_time.perf_counter() - _t_grow0) * 1000
                 self._find_predicted_bonus(spec_info)

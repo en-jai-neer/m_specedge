@@ -21,10 +21,25 @@ def parse_ts(ts_str):
     return datetime.fromisoformat(ts_str).timestamp()
 
 
-def compute_pipeline_t0(cli_lines):
-    """Compute pipeline start time in wall-clock seconds from client JSONL."""
+def compute_pipeline_t0(cli_lines, req_idx=None):
+    """Compute pipeline start time in wall-clock seconds from client JSONL.
+
+    For multi-query runs, each query resets _t0. Use req_idx to select which
+    query's t0 to compute (default: first query found, usually req_idx=0).
+    """
+    # Find the first req_idx if not specified
+    if req_idx is None:
+        for l in cli_lines:
+            if l.get('target', {}).get('phase') in ('bootstrap', 'async'):
+                req_idx = l.get('req_idx', 0)
+                break
+        if req_idx is None:
+            req_idx = 0
+
     estimates = []
     for l in cli_lines:
+        if l.get('req_idx', 0) != req_idx:
+            continue
         t = l.get('target', {})
         phase = t.get('phase')
         if phase in ('bootstrap', 'async'):
@@ -45,6 +60,27 @@ def compute_pipeline_t0(cli_lines):
     return sum(estimates) / len(estimates)
 
 
+def _globalize_abs(step, pipeline_t0):
+    """Convert per-query abs_* values to global ms from pipeline_t0.
+
+    Each query resets _t0 = perf_counter(). abs_* values are relative to that.
+    We recover per-query t0 from: wall_timestamp - abs_log/1000 = query_t0_wall.
+    Then offset = (query_t0_wall - pipeline_t0) * 1000 gives the ms shift.
+    """
+    t = step.get('target', {})
+    abs_log = t.get('abs_log', t.get('abs_bsg_end', 0))
+    if abs_log <= 0:
+        return 0.0
+    ts_wall = parse_ts(step['timestamp'])
+    query_t0 = ts_wall - abs_log / 1000
+    return (query_t0 - pipeline_t0) * 1000  # ms offset
+
+def _get_abs(step, key, offset_ms):
+    """Get abs_* value adjusted to global time."""
+    v = step.get('target', {}).get(key, 0)
+    return v + offset_ms if v > 0 else 0
+
+
 def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
     with open(cli_path) as f:
         cli_lines = [json.loads(l) for l in f if l.strip()]
@@ -55,6 +91,10 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
 
     bootstraps = [l for l in cli_lines if l.get('target', {}).get('phase') == 'bootstrap']
     async_steps = [l for l in cli_lines if l.get('target', {}).get('phase') == 'async']
+
+    # Precompute per-step global offset (for multi-query abs_* conversion)
+    _bs_offsets = [_globalize_abs(bs, pipeline_t0) for bs in bootstraps]
+    _as_offsets = [_globalize_abs(s, pipeline_t0) for s in async_steps]
 
     # --- Parse server events with edge time ---
     srv_trees = []   # tree events
@@ -72,38 +112,52 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
             srv_targets.append(e)
 
     # --- Build client tree-send list in FIFO order ---
-    cli_tree_sends = []  # list of tree_sent_ms
-    for bs in bootstraps:
-        cli_tree_sends.append(bs['target'].get('abs_tree_sent', 0))
-    for s in async_steps:
+    cli_tree_sends = []  # list of tree_sent_ms (global)
+    for i_bs, bs in enumerate(bootstraps):
+        off = _bs_offsets[i_bs]
+        cli_tree_sends.append(bs['target'].get('abs_tree_sent', 0) + off)
+    for i_s, s in enumerate(async_steps):
         t = s['target']
+        off = _as_offsets[i_s]
         if t.get('abs_tree_sent', 0) > 0:
-            cli_tree_sends.append(t['abs_tree_sent'])
+            cli_tree_sends.append(t['abs_tree_sent'] + off)
         fc = t.get('fill_count', 0)
         if fc > 0:
-            bsg = t.get('abs_bsg_end', 0)
-            log = t.get('abs_log', 0)
+            bsg = t.get('abs_bsg_end', 0) + off
+            log = t.get('abs_log', 0) + off
             fd = (log - bsg) / fc if fc > 0 else 0
             for fi in range(fc):
                 cli_tree_sends.append(bsg + fi * fd + 3)
 
-    # --- Skip prefill tree event ---
-    skip = 0
-    if (srv_trees and srv_trees[0]['action'] == 'accept'
-            and not srv_trees[0].get('has_gate', True)):
-        skip = 1
-
-    # --- Match server tree events to client tree sends ---
+    # --- Match server tree events to server target events ---
+    # Each accept tree corresponds to the NEXT target in order.
+    # Prefill accepts pair with prefill targets; regular accepts pair with
+    # non-prefill targets.  Build a single ordered target queue so the
+    # pairing stays aligned even across multiple queries (5q has 5 prefills).
     matched = []  # (srv_tree, cli_sent_ms, srv_target_or_None)
-    tgt_idx = 0
-    srv_tgt_nopre = [t for t in srv_targets if not t.get('prefill')]
-    for i, te in enumerate(srv_trees[skip:]):
-        cli_sent = cli_tree_sends[i] if i < len(cli_tree_sends) else None
+    tgt_queue = list(srv_targets)  # all targets in order (prefill + non-prefill)
+    tgt_qi = 0
+    cli_send_i = 0
+    prefill_tree_set = set()  # track prefill tree indices to skip in cli_sent matching
+
+    for i, te in enumerate(srv_trees):
         tgt = None
-        if te['action'] == 'accept' and tgt_idx < len(srv_tgt_nopre):
-            tgt = srv_tgt_nopre[tgt_idx]
-            tgt_idx += 1
-        matched.append((te, cli_sent, tgt))
+        is_prefill_tree = False
+        if te['action'] == 'accept' and tgt_qi < len(tgt_queue):
+            tgt = tgt_queue[tgt_qi]
+            tgt_qi += 1
+            is_prefill_tree = tgt.get('prefill', False)
+
+        if is_prefill_tree:
+            # Prefill tree — no client send corresponds to it
+            prefill_tree_set.add(i)
+            matched.append((te, None, tgt))
+        else:
+            cli_sent = cli_tree_sends[cli_send_i] if cli_send_i < len(cli_tree_sends) else None
+            cli_send_i += 1
+            matched.append((te, cli_sent, tgt))
+
+    srv_tgt_nopre = [t for t in srv_targets if not t.get('prefill')]
 
     # --- Match accepted targets to async steps (epoch-aware) ---
     # After a break, client clears pending → some server targets are discarded.
@@ -149,7 +203,7 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
     print(f"Matched {len(tgt_to_step)} targets to {step_i} steps (of {len(async_steps)} total)")
 
     print(f"pipeline_t0 offset check: first srv tree at edge {srv_trees[0]['edge_ms']:.1f}ms")
-    print(f"Matched: {len(matched)} tree events, {tgt_idx} accepted")
+    print(f"Matched: {len(matched)} tree events, {tgt_qi} accepted")
 
     # --- Draw ---
     end_s = start_s + window_s
@@ -162,11 +216,12 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
     # === EDGE: Bootstrap blocks ===
     for i_bs, bs in enumerate(bootstraps):
         bt = bs['target']
-        ts_ms = bt.get('abs_tree_sent', 0)
-        be_ms = bt.get('abs_bsg_end', 0)
+        off = _bs_offsets[i_bs]
+        ts_ms = bt.get('abs_tree_sent', 0) + off
+        be_ms = bt.get('abs_bsg_end', 0) + off
         if not in_w(ts_ms): continue
-        if i_bs == 0:
-            gs = bt.get('abs_grow_start', 0)
+        if i_bs == 0 or (i_bs > 0 and _bs_offsets[i_bs] != _bs_offsets[i_bs - 1]):
+            gs = bt.get('abs_grow_start', 0) + off
             gd = bt.get('initial_grow_ms', 0)
             if gd > 1:
                 ax.barh(y_edge, ms(gd), left=ms(gs), height=bh,
@@ -177,19 +232,20 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
                     color=c, edgecolor='#2E7D32', linewidth=0.8, alpha=0.7)
 
     # === EDGE: Async step blocks ===
-    for s in async_steps:
+    for i_s, s in enumerate(async_steps):
         t = s['target']
-        recv = t.get('abs_recv', 0)
+        off = _as_offsets[i_s]
+        recv = t.get('abs_recv', 0) + off
         if not in_w(recv): continue
 
         recv_s = ms(recv)
         proc_s = ms(t.get('process_ms', 0))
         rb_s = ms(t.get('rollback_ms', 0))
         valid = t.get('speculation_valid', False)
-        send_s = ms(t.get('abs_send_start', 0))
-        tree_sent_s = ms(t.get('abs_tree_sent', 0))
-        bsg_end_s = ms(t.get('abs_bsg_end', 0))
-        log_s = ms(t.get('abs_log', 0))
+        send_s = ms(t.get('abs_send_start', 0) + off)
+        tree_sent_s = ms(t.get('abs_tree_sent', 0) + off)
+        bsg_end_s = ms(t.get('abs_bsg_end', 0) + off)
+        log_s = ms(t.get('abs_log', 0) + off)
         fill_count = t.get('fill_count', 0)
 
         # Process (purple)
@@ -235,7 +291,7 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
         te_edge = te['edge_ms']
         if not in_w(te_edge): continue
 
-        if action == 'accept' and tgt is not None:
+        if action == 'accept' and tgt is not None and not tgt.get('prefill'):
             e2e = tgt.get('server_end_to_end_t', 50)
             # Server block: from tree_accept to target (= e2e duration)
             srv_start = te_edge
@@ -246,29 +302,49 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
             step = tgt_to_step.get(id(tgt))
             is_wasted = (step is None)
 
+            # Slight inset so adjacent blocks have visible gap
+            gap_ms = 2  # 2ms gap between blocks
+            draw_start = srv_start + gap_ms / 2
+            draw_dur = max(1, block_dur - gap_ms)
             if is_wasted:
                 # Wasted verify: server processed but client discarded (break cleared pending)
-                ax.barh(y_srv, ms(block_dur), left=ms(srv_start), height=bh,
-                        color='#EF5350', edgecolor='#C62828', linewidth=0.8, alpha=0.6)
+                ax.barh(y_srv, ms(draw_dur), left=ms(draw_start), height=bh,
+                        color='#EF5350', edgecolor='#C62828', linewidth=1.0, alpha=0.6)
             else:
-                ax.barh(y_srv, ms(block_dur), left=ms(srv_start), height=bh,
-                        color='#2196F3', edgecolor='#1565C0', linewidth=0.8, alpha=0.85)
+                ax.barh(y_srv, ms(draw_dur), left=ms(draw_start), height=bh,
+                        color='#2196F3', edgecolor='#1565C0', linewidth=1.0, alpha=0.85)
 
             # SEND arrow: edge tree_sent → server block start
-            if cli_sent is not None and cli_sent > 0:
+            # Find nearest cli_send that's 10-200ms before server arrival
+            best_cli = None
+            best_diff = 999
+            for cs in cli_tree_sends:
+                d = srv_start - cs
+                if 10 < d < 200 and d < best_diff:
+                    best_diff = d
+                    best_cli = cs
+            if best_cli is not None and (in_w(best_cli) or in_w(srv_start)):
                 arrow_color = '#EF9A9A' if is_wasted else '#90CAF9'
                 ax.annotate('', xy=(ms(srv_start), y_srv + bh),
-                            xytext=(ms(cli_sent), y_edge),
+                            xytext=(ms(best_cli), y_edge),
                             arrowprops=dict(arrowstyle='->', color=arrow_color,
-                                            linewidth=0.7, alpha=0.35 if is_wasted else 0.45))
+                                            linewidth=0.7, alpha=0.35 if is_wasted else 0.45),
+                            annotation_clip=True)
 
             # RETURN arrow: server block end → edge recv (only for used results)
             if step is not None:
-                recv_ms = step['target']['abs_recv']
-                ax.annotate('', xy=(ms(recv_ms), y_edge),
-                            xytext=(ms(srv_end_ms), y_srv + bh),
-                            arrowprops=dict(arrowstyle='->', color='#42A5F5',
-                                            linewidth=0.7, alpha=0.45))
+                # Find this step's index in async_steps to get its offset
+                step_idx_in_async = next(
+                    (i for i, s in enumerate(async_steps) if id(s) == id(step)), None)
+                step_off = _as_offsets[step_idx_in_async] if step_idx_in_async is not None else 0
+                recv_ms = step['target']['abs_recv'] + step_off
+                if ((in_w(recv_ms) or in_w(srv_end_ms))
+                        and 0 < recv_ms - srv_end_ms < 300):
+                    ax.annotate('', xy=(ms(recv_ms), y_edge),
+                                xytext=(ms(srv_end_ms), y_srv + bh),
+                                arrowprops=dict(arrowstyle='->', color='#42A5F5',
+                                                linewidth=0.7, alpha=0.45),
+                                annotation_clip=True)
             accept_idx += 1
 
         elif action == 'gate_reject':
@@ -277,30 +353,34 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
             ax.plot(ms(te_edge) + 0.002, y_srv + bh / 2, 'x',
                     color='#B71C1C', markersize=7, markeredgewidth=2, zorder=5)
             # Send arrow for rejected tree
-            if cli_sent is not None and cli_sent > 0:
+            best_cli = None
+            best_diff = 999
+            for cs in cli_tree_sends:
+                d = te_edge - cs
+                if 10 < d < 200 and d < best_diff:
+                    best_diff = d
+                    best_cli = cs
+            if best_cli is not None and (in_w(best_cli) or in_w(te_edge)):
                 ax.annotate('', xy=(ms(te_edge), y_srv + bh),
-                            xytext=(ms(cli_sent), y_edge),
+                            xytext=(ms(best_cli), y_edge),
                             arrowprops=dict(arrowstyle='->', color='#EF9A9A',
-                                            linewidth=0.5, alpha=0.3))
+                                            linewidth=0.5, alpha=0.3),
+                            annotation_clip=True)
 
         elif action == 'chain_reject':
             ax.barh(y_srv, 0.003, left=ms(te_edge), height=bh,
                     color='#FF8A65', edgecolor='#E64A19', linewidth=0.3, alpha=0.7)
 
-    # === SERVER: Prefill block ===
-    prefill_tree = None
-    prefill_tgt = None
-    if skip > 0:
-        prefill_tree = srv_trees[0]
-        prefill_tgt = next((t for t in srv_targets if t.get('prefill')), None)
-    if prefill_tree and prefill_tgt and in_w(prefill_tree['edge_ms']):
-        pf_start = prefill_tree['edge_ms']
-        pf_end = prefill_tgt['edge_ms']
-        if pf_end > pf_start:
-            ax.barh(y_srv, ms(pf_end - pf_start), left=ms(pf_start), height=bh,
-                    color='#64B5F6', edgecolor='#1565C0', linewidth=0.8, alpha=0.6)
-            ax.text(ms((pf_start + pf_end) / 2), y_srv + bh / 2, 'PF',
-                    ha='center', va='center', fontsize=6, color='white', fontweight='bold')
+    # === SERVER: Prefill blocks (one per query) ===
+    for te, _, tgt in matched:
+        if tgt is not None and tgt.get('prefill'):
+            pf_start = te['edge_ms']
+            pf_end = tgt['edge_ms']
+            if in_w(pf_start) and pf_end > pf_start:
+                ax.barh(y_srv, ms(pf_end - pf_start), left=ms(pf_start), height=bh,
+                        color='#64B5F6', edgecolor='#1565C0', linewidth=0.8, alpha=0.6)
+                ax.text(ms((pf_start + pf_end) / 2), y_srv + bh / 2, 'PF',
+                        ha='center', va='center', fontsize=6, color='white', fontweight='bold')
 
     # === Labels & legend ===
     ax.set_xlim(start_s - 0.05, end_s)
@@ -326,8 +406,8 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
                    markeredgewidth=2, label='Gate ×'),
     ]
     ax.legend(handles=legend, loc='upper right', fontsize=6.5, ncol=4)
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=150, bbox_inches='tight')
+    plt.subplots_adjust(left=0.05, right=0.98, top=0.92, bottom=0.12)
+    plt.savefig(out_path, dpi=150)
     print(f'Saved: {out_path}')
 
 
