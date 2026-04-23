@@ -1177,6 +1177,17 @@ class InferenceController:
                         _last_fresh = int(self._pipeline_last_fresh[batch_idx])
                         if _n_accepted > 0:
                             self._inf_last_bonus[_cid] = (_last_fresh, _bonus)
+                            # Check if tree was fully accepted (n_accepted == tree_depth)
+                            # Tree depth = max position - min position in this batch
+                            _pos = self._position_ids[batch_idx, :_n_accepted]
+                            _tree_depth = (_pos.max() - _pos.min()).item()
+                            _accept_depth = _last_accepted[batch_idx].item()
+                            if _tree_depth > 0 and _accept_depth < _tree_depth:
+                                # Not fully accepted → 14B corrected draft → client will break
+                                self._chain_broken[_cid] = True
+                                self._logger.info(
+                                    "CHAIN_PREBREAK: client=%d accept_depth=%d tree_depth=%d → fill trees will be rejected",
+                                    _cid, _accept_depth, _tree_depth)
                         else:
                             self._logger.info("BONUS_SKIP: client=%d n_accepted=0, keeping old bonus=%s", _cid, self._inf_last_bonus.get(_cid))
                 # Step 2: send response FIRST (low latency — same as baseline)
