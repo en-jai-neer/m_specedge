@@ -690,32 +690,31 @@ class InferenceController:
                         self._logger.info("Inference loop shutting down gracefully")
                         return
 
+                    import time as _time_loop
+                    _tree_recv_t = _time_loop.perf_counter()
+
                     req = specedge_pb2.ValidateRequest()
                     req.ParseFromString(raw_data)
 
-                    # Skip old-style speculative requests — let _process_speculative handle via get_nowait()
                     if req.speculative:
                         self._pending_speculative_raw = raw_data
                         continue
 
-                    # Pipeline gate: bonus-only check (last_fresh removed — different tree
-                    # flattening on client vs server makes last_fresh unreliable)
                     _pipe_tok = req.speculative_token_id if not req.speculative else b""
+                    _has_gate = bool(_pipe_tok and len(_pipe_tok) >= 8)
+                    _n_input = len(req.input_ids) // 8 if req.input_ids else 0  # rough token count
 
-                    # No gate = fresh tree after break → reset chain_broken + flush stale
-                    if self._pipeline_mode and (not _pipe_tok or len(_pipe_tok) < 8):
+                    # No gate = fresh tree after break → reset chain_broken
+                    if self._pipeline_mode and not _has_gate:
                         if hasattr(self, '_chain_broken'):
                             self._chain_broken[req.client_idx] = False
 
-                    if _pipe_tok and len(_pipe_tok) >= 8:
+                    if _has_gate:
                         self._pipeline_mode = True
-                        # Fast reject: chain already broken → skip gate check + verify
+                        # Fast reject: chain already broken
                         if getattr(self, '_chain_broken', {}).get(req.client_idx, False):
-                            self._logger.info("CHAIN_REJECT: client=%d (chain broken, skipping verify)", req.client_idx)
-                            self._resp_queue.put((
-                                (b"", 0, 0.0, 0, 0, b"", False, b"", 0),
-                                req.client_idx,
-                            ))
+                            self._result_logger.log({"tree": {"action": "chain_reject", "client": req.client_idx, "n_input": _n_input}})
+                            self._resp_queue.put(((b"",0,0.0,0,0,b"",False,b"",0), req.client_idx))
                             continue
                         import numpy as np
                         _gate_vals = np.frombuffer(_pipe_tok[:min(len(_pipe_tok), 16)], dtype=np.int64)
@@ -723,19 +722,15 @@ class InferenceController:
                         _last = getattr(self, '_inf_last_bonus', {}).get(req.client_idx, None)
                         _actual_bonus = _last[1] if isinstance(_last, tuple) else None
                         _match = (_actual_bonus is not None and _expected_bonus == _actual_bonus)
-                        self._logger.info("GATE: client=%d expected_bonus=%d actual_bonus=%s match=%s",
-                                          req.client_idx, _expected_bonus, _actual_bonus, _match)
                         if not _match:
-                            # Do NOT poison _inf_last_bonus — keep previous valid bonus
-                            # Set chain_broken → skip subsequent gated trees without verify
                             if hasattr(self, '_chain_broken'):
                                 self._chain_broken[req.client_idx] = True
-                            self._resp_queue.put((
-                                (b"", 0, 0.0, 0, 0, b"", False, b"", 0),
-                                req.client_idx,
-                            ))
+                            self._result_logger.log({"tree": {"action": "gate_reject", "client": req.client_idx, "expected": _expected_bonus, "actual": _actual_bonus, "n_input": _n_input}})
+                            self._resp_queue.put(((b"",0,0.0,0,0,b"",False,b"",0), req.client_idx))
                             continue
 
+                    # Tree accepted for verify
+                    self._result_logger.log({"tree": {"action": "accept", "client": req.client_idx, "has_gate": _has_gate, "n_input": _n_input}})
                     self._request_batches.append(req)
 
                 if len(self._request_batches) == 0:
@@ -1145,8 +1140,11 @@ class InferenceController:
             _pipeline_active = getattr(self, '_pipeline_mode', False)
 
             if _pipeline_active:
-                # Pipeline: reorder KV first (needed for gate), then send response
-                bonus_per_batch = self._reorder_kv_cache(selection=selection)
+                # Pipeline: compute gate bytes (cheap), send response, THEN reorder KV (expensive)
+                # Step 1: compute acceptance + bonus/last_fresh (fast — no KV copy)
+                _t_accept0 = _time.perf_counter()
+                bonus_per_batch, _last_accepted = self._compute_acceptance(selection=selection)
+                _t_accept1 = _time.perf_counter()
                 if not hasattr(self, '_inf_last_bonus'):
                     self._inf_last_bonus = {}
                 import numpy as _np
@@ -1162,6 +1160,7 @@ class InferenceController:
                             self._inf_last_bonus[_cid] = (_last_fresh, _bonus)
                         else:
                             self._logger.info("BONUS_SKIP: client=%d n_accepted=0, keeping old bonus=%s", _cid, self._inf_last_bonus.get(_cid))
+                # Step 2: send response FIRST (low latency — same as baseline)
                 for batch_idx, client_idx in enumerate(self._client_indices):
                     if client_idx == -1:
                         continue
@@ -1175,6 +1174,12 @@ class InferenceController:
                         _gate_bytes,
                     )
                     self._resp_queue.put((resp_data, client_idx.item()))
+                # Step 3: reorder KV cache AFTER response sent (expensive gather+copy)
+                _t_resp_sent = _time.perf_counter()
+                self._finish_reorder(_last_accepted)
+                _t_reorder_done = _time.perf_counter()
+                import sys
+                print(f"PIPE_TIMING: accept={(_t_accept1 - _t_accept0)*1000:.1f}ms resp_send={(_t_resp_sent - _t_accept1)*1000:.1f}ms reorder={(_t_reorder_done - _t_resp_sent)*1000:.1f}ms", file=sys.stderr, flush=True)
             else:
                 # Standard: send response FIRST (low latency), then reorder KV
                 for batch_idx, client_idx in enumerate(self._client_indices):
@@ -1234,11 +1239,8 @@ class InferenceController:
             case _:
                 raise ValueError(f"Unknown batch type: {self._batch_type}")
 
-    def _reorder_kv_cache(self, selection: torch.Tensor):
-        import time as _time
-        _do_prof = self._profile
-        _rt0 = _time.perf_counter()
-
+    def _compute_acceptance(self, selection: torch.Tensor):
+        """Fast: compute last_accepted, bonus, last_fresh. No KV copy."""
         offset = self._cache_seq_indices[:, 0][None, :].T
 
         target_choices_list = []
@@ -1253,15 +1255,11 @@ class InferenceController:
 
         logit_mask = target_choices == self._input_ids[..., 1:]
 
-        _batch_indices = self._cache_batch_indices.flatten()
-        _seq_indices = self._cache_seq_indices.flatten()
-
         tree_mask = torch.empty(
             (self._batch_size, self._max_budget, self._max_budget),
             dtype=torch.float16,
             device=self._device,
         )
-
         for batch_idx in range(self._batch_size):
             b_offset = self._cache_seq_indices[batch_idx, 1]
             tree_mask[batch_idx].copy_(
@@ -1271,46 +1269,43 @@ class InferenceController:
             )
 
         position = self._position_ids[:, 1:] - offset
-
         accepted_mask = logit_mask[:, None, :] & tree_mask.to(torch.bool)
-
         last_accepted_val, last_accepted_indices = (
             position * (accepted_mask.sum(dim=-1) == position)
         ).max(dim=-1)
-
         last_accepted = torch.where(
             last_accepted_val == 0, 0, last_accepted_indices + 1
         )
 
-        # Compute bonus per batch (always needed for KV reorder)
+        # Compute bonus + last_fresh (cheap)
         self._pipeline_bonus = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
         for b in range(self._batch_size):
             la = last_accepted[b].item()
             self._pipeline_bonus[b] = selection[b, la].item()
 
-        # Last_fresh only needed for pipeline gate (skip for standard path)
-        if getattr(self, '_pipeline_mode', False):
-            self._pipeline_last_fresh = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
-            for b in range(self._batch_size):
-                la = last_accepted[b].item()
-                self._pipeline_last_fresh[b] = self._input_ids[b, la + 1].item() if la + 1 < self._input_ids.size(1) else 0
+        self._pipeline_last_fresh = torch.zeros(self._batch_size, dtype=torch.long, device=self._device)
+        for b in range(self._batch_size):
+            la = last_accepted[b].item()
+            self._pipeline_last_fresh[b] = self._input_ids[b, la + 1].item() if la + 1 < self._input_ids.size(1) else 0
 
+        return self._pipeline_bonus, last_accepted
+
+    def _finish_reorder(self, last_accepted):
+        """Slow: gather + KV cache copy. Call AFTER response is sent."""
+        import time as _time
+        _do_prof = self._profile
         if _do_prof:
-            torch.cuda.synchronize(self._device)
-            _rt1 = _time.perf_counter()
-            _reorder_compute = (_rt1 - _rt0) * 1000
+            _rt0 = _time.perf_counter()
             _gather_total = 0.0
             _kv_save_total = 0.0
         for batch_idx, client_idx in enumerate(self._client_indices):
             if client_idx == -1:
                 continue
-
             src_mask = self._attention_mask[batch_idx, 0, last_accepted[batch_idx], :]
             b_src_indices = torch.where(src_mask)[0]
             b_dest_indices = torch.arange(
                 b_src_indices.size(-1), dtype=torch.long, device=self._device
             )
-
             if _do_prof:
                 _tg = _time.perf_counter()
             self._engine.gather(batch_idx, b_src_indices, b_dest_indices)
@@ -1318,7 +1313,6 @@ class InferenceController:
                 torch.cuda.synchronize(self._device)
                 _gather_total += (_time.perf_counter() - _tg) * 1000
                 _ts = _time.perf_counter()
-
             self.k_cache[:, client_idx, ...].copy_(
                 self._engine._past_key_values.k_cache[:, batch_idx, ...]
             )
@@ -1328,12 +1322,29 @@ class InferenceController:
             if _do_prof:
                 torch.cuda.synchronize(self._device)
                 _kv_save_total += (_time.perf_counter() - _ts) * 1000
-
         if _do_prof:
             self._logger.info(
-                "REORDER: compute=%.2fms gather=%.2fms kv_save=%.2fms",
-                _reorder_compute, _gather_total, _kv_save_total,
+                "REORDER: gather=%.2fms kv_save=%.2fms",
+                _gather_total, _kv_save_total,
             )
+
+    def _reorder_kv_cache(self, selection: torch.Tensor):
+        """Full reorder: compute acceptance + KV gather+copy. Used by baseline path."""
+        import time as _time
+        _do_prof = self._profile
+        _rt0 = _time.perf_counter()
+
+        bonus_per_batch, last_accepted = self._compute_acceptance(selection)
+
+        if _do_prof:
+            torch.cuda.synchronize(self._device)
+            _rt1 = _time.perf_counter()
+            _reorder_compute = (_rt1 - _rt0) * 1000
+
+        self._finish_reorder(last_accepted)
+
+        if _do_prof:
+            self._logger.info("REORDER: compute=%.2fms (+ gather/kv_save logged above)", _reorder_compute)
 
         return self._pipeline_bonus
 
