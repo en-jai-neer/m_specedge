@@ -29,9 +29,14 @@ Pipeline이 best baseline (beam=8 proactive) 대비 **+15% 더 빠름**.
 | GSM8K | 33.4 | 33.3 | **38.8** | **+16.4%** |
 | MATH500 | 35.0 | 35.0 | **42.7** | **+21.8%** |
 
-+50ms에서 BL8 ≈ BL3 (proactive 이점 없음 — idle 시간 짧아서). Pipeline gain은 RTT 낮을수록 더 큼 (+16~22% at 50ms vs +15~19% at 100ms).
+Baseline은 adaptive proactive — RTT에 따라 proactive depth 자동 조절:
+- +100ms RTT: proactive depth 5.4~5.5 (budget ~106ms)
+- +50ms RTT: proactive depth 3.0 (budget ~72ms) → BL8 ≈ BL3
+
+Pipeline gain은 RTT 낮을수록 더 큼 (+16~22% at 50ms vs +15~19% at 100ms).
 
 ![Throughput comparison](v26_throughput_rtt_comparison.png)
+![E2E comparison](v26_e2e_comparison.png)
 
 ### Depth-based gate
 
