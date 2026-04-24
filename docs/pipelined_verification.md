@@ -13,14 +13,18 @@
 
 Pipeline이 best baseline (beam=8 proactive) 대비 **+15% 더 빠름**.
 
-### 32q GSM8K, +100ms RTT (additional_latency_ms=50), Qwen3-1.7B→14B
+### 56q GSM8K + MATH500, +100ms RTT (additional_latency_ms=50), Qwen3-1.7B→14B
 
-| Config | Tokens | Wall (s) | tok/s | vs BL beam=8 |
-|---|---|---|---|---|
-| Baseline beam=8 (proactive) | 8634 | 294.2 | 29.4 | — |
-| **Pipeline beam=3 (executor)** | **8336** | **247.3** | **33.7** | **+15%** |
+| Dataset | BL beam=8 tok/s | Pipeline tok/s | Delta |
+|---|---|---|---|
+| GSM8K (56q) | 29.5 | **33.8** | **+14.7%** |
+| MATH500 (56q) | 32.2 | **38.2** | **+18.7%** |
 
-32q에서도 +15% 유지. Pipeline 78% valid chain rate, TimeoutError 없이 안정 완료.
+MATH500에서 더 큰 개선 (+18.7%) — acceptance rate가 높아 valid chain이 더 길어짐.
+
+### Depth-based gate
+
+서버가 tree verify 후 `n_accepted < tree_depth`이면 14B가 draft를 교정한 것 → client가 break할 것 → fill tree를 즉시 reject (`chain_broken = True`). 단일 client throughput은 동일하지만 서버 GPU idle time 증가 → multi-client에서 이점.
 
 ### Key Optimizations (cumulative)
 
