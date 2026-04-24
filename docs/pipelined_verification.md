@@ -1,42 +1,41 @@
 # Pipelined Verification: Async Speculative Verify
 
-## Latest Results (v26, 2026-04-23)
+## Latest Results (v26, 2026-04-24)
 
-### 1q GSM8K, +100ms RTT (additional_latency_ms=50), Qwen3-1.7B→14B
+### Proactive Budget Fix
 
-| Config | tok/s | vs BL beam=3 |
-|---|---|---|
-| Baseline beam=3 | 21.3 | — |
-| Baseline beam=8 (proactive) | 28.6 | +34% |
-| Baseline beam=12 (proactive) | 27.9 | +31% |
-| **Pipeline beam=3 (executor)** | **33.0** | **+55%** |
+Proactive time budget가 `server_e2e + return_network`만 사용하여 send-side latency (~50ms) 누락 → idle gap.
+Fix: `client_wait EMA` (실제 send→recv 시간) 사용. 1줄 수정으로 baseline +18~24%.
 
-Pipeline이 best baseline (beam=8 proactive) 대비 **+15% 더 빠름**.
+**+100ms RTT, GSM8K 56q:**
 
-### 56q GSM8K + MATH500, Qwen3-1.7B→14B
+| Config | Depth | tok/s | vs Old BL8 |
+|---|---|---|---|
+| BL8 old budget | 5.5 | 29.5 | — |
+| BL8 budget fix | 8.0 | **35.0** | **+18.6%** |
+| BL12 budget fix | 9.0 | **36.5** | **+23.9%** |
+| Pipeline beam=3 | — | 34.3 | +16.3% |
 
-**+100ms RTT (additional_latency_ms=50):**
+Budget fix 후 BL12가 pipeline보다 +6.5% 빠름. Pipeline은 beam_len=3으로 고정 — 더 큰 beam에서 역전 가능성 테스트 중.
 
-| Dataset | BL3 | BL8 | Pipeline | vs BL8 |
-|---|---|---|---|---|
-| GSM8K | — | 29.5 | **33.8** | **+14.7%** |
-| MATH500 | — | 32.2 | **38.2** | **+18.7%** |
+![Budget fix comparison](v26_budget_fix_comparison.png)
 
-**+50ms RTT (additional_latency_ms=25):**
+### 56q GSM8K + MATH500 (old budget baseline)
 
-| Dataset | BL3 | BL8 | Pipeline | vs BL8 |
-|---|---|---|---|---|
-| GSM8K | 33.4 | 33.3 | **38.8** | **+16.4%** |
-| MATH500 | 35.0 | 35.0 | **42.7** | **+21.8%** |
+| RTT | Dataset | BL3 Adaptive | BL8 Adaptive | Pipeline | vs BL8 |
+|---|---|---|---|---|---|
+| 0ms | GSM8K | 50.3 | 50.5 | 46.5 | -7.7% |
+| 0ms | MATH500 | 53.1 | 53.2 | 49.1 | -7.7% |
+| +50ms | GSM8K | 33.4 | 33.3 | **39.4** | **+18.3%** |
+| +50ms | MATH500 | 35.0 | 35.0 | **43.1** | **+23.1%** |
+| +100ms | GSM8K | — | 29.5 | **34.3** | **+16.3%** |
+| +100ms | MATH500 | — | 32.2 | **38.6** | **+19.9%** |
 
-Baseline은 adaptive proactive — RTT에 따라 proactive depth 자동 조절:
-- +100ms RTT: proactive depth 5.4~5.5 (budget ~106ms)
-- +50ms RTT: proactive depth 3.0 (budget ~72ms) → BL8 ≈ BL3
+### Accuracy (temperature 0, greedy)
 
-Pipeline gain은 RTT 낮을수록 더 큼 (+16~22% at 50ms vs +15~19% at 100ms).
+**GSM8K**: Pipeline = Baseline accuracy — 54/56 (96.4%) 전 RTT 동일.
 
-![Throughput comparison](v26_throughput_rtt_comparison.png)
-![E2E comparison](v26_e2e_comparison.png)
+**MATH500**: Pipeline이 +50ms/+100ms에서 3-4개 더 틀림 (38/56 vs 42/56). KV cache 상태 차이로 token divergence. 13-14개(~25%)는 max_tokens=512 truncation.
 
 ### Depth-based gate
 
@@ -52,23 +51,39 @@ Pipeline gain은 RTT 낮을수록 더 큼 (+16~22% at 50ms vs +15~19% at 100ms).
 | + response-before-reorder | ~30 | +2% |
 | **+ `run_in_executor(grow_tree)` (return path fix)** | **33.0** | **+10%** |
 
-### Timeline Comparison
+### Timeline Comparison (56q GSM8K, 4-second window)
 
-**Baseline beam=3** — edge가 서버 응답 기다리며 idle:
+#### +100ms RTT — Early (t=2s, startup + gate rejects)
 
-![BL beam=3](timeline_v26_bl_beam3.png)
+**Baseline adaptive (BL8)**:
+![BL8 +100ms early](timeline_v26_gsm8k_bl8_early_4s.png)
 
-**Baseline beam=8** — proactive가 idle을 일부 채움:
+**Pipeline**:
+![Pipe +100ms early](timeline_v26_gsm8k_pipe_early_4s.png)
 
-![BL beam=8](timeline_v26_bl_beam8.png)
+#### +100ms RTT — Mid (t=72s, steady state)
 
-**Baseline beam=12** — proactive 더 깊지만 수확 체감:
+**Baseline adaptive (BL8)**:
+![BL8 +100ms mid](timeline_v26_gsm8k_bl8_4s.png)
 
-![BL beam=12](timeline_v26_bl_beam12.png)
+**Pipeline**:
+![Pipe +100ms mid](timeline_v26_gsm8k_pipe_4s.png)
 
-**Pipeline beam=3** — edge가 거의 쉬지 않고 연속 tree build:
+#### +50ms RTT — Early (t=2s)
 
-![Pipeline executor](timeline_v26_pipe_executor.png)
+**Baseline adaptive (BL8)**:
+![BL8 +50ms early](timeline_v26_gsm8k_bl8_50ms_early_4s.png)
+
+**Pipeline**:
+![Pipe +50ms early](timeline_v26_gsm8k_pipe_50ms_early_4s.png)
+
+#### +50ms RTT — Mid (t=72s, steady state)
+
+**Baseline adaptive (BL8)**:
+![BL8 +50ms mid](timeline_v26_gsm8k_bl8_50ms_4s.png)
+
+**Pipeline**:
+![Pipe +50ms mid](timeline_v26_gsm8k_pipe_50ms_4s.png)
 
 ### Return Path Fix: `run_in_executor(grow_tree)`
 

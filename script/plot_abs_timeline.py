@@ -419,21 +419,27 @@ def plot_baseline(cli_path, out_path, window_s=5.0, start_s=0.0):
     if not steps:
         print("No baseline steps found"); return
 
+    # Compute per-step global offset (same as pipeline)
+    bl_t0 = compute_pipeline_t0(cli_lines, req_idx=0)
+    _bl_offsets = [_globalize_abs(s, bl_t0) for s in steps]
+
     end_s = start_s + window_s
     fig, ax = plt.subplots(figsize=(22, 5))
     y_edge, y_srv, bh = 1.0, 0.0, 0.3
 
-    for s in steps:
+    for i_s, s in enumerate(steps):
         t = s['target']
-        draft_start = t.get('abs_draft_start', 0) / 1000
-        before_verify = t.get('abs_before_verify', 0) / 1000
-        after_verify = t.get('abs_after_verify', 0) / 1000
+        off = _bl_offsets[i_s] / 1000  # offset in seconds
+        draft_start = t.get('abs_draft_start', 0) / 1000 + off
+        before_verify = t.get('abs_before_verify', 0) / 1000 + off
+        after_verify = t.get('abs_after_verify', 0) / 1000 + off
         server_ms = t.get('server_e2e_ms', 50)
         draft_e2e = s.get('draft', {}).get('end_to_end', 0) / 1000
         proactive_draft = t.get('proactive_draft', 0) / 1000
         prev_proactive = t.get('prev_proactive', False)
 
-        if draft_start > end_s: break
+        if draft_start > end_s: continue
+        if after_verify < start_s: continue
 
         if draft_e2e > 0.001:
             color = '#AB47BC' if prev_proactive else '#4CAF50'

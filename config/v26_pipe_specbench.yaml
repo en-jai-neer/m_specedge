@@ -1,0 +1,54 @@
+version: 1
+opt: 2
+base:
+  result_path: "result/demo"
+  exp_name: "v26_pipe_specbench"
+  dtype: fp16
+  seed: 42
+  ssh_key: ~/.ssh/id_ed25519_quorra1
+  max_len: 2048
+server:
+  process_name: server
+  target_model: Qwen/Qwen3-14B
+  device: cuda:0
+  dtype: fp16
+  temperature: 0
+  max_batch_size: 1
+  num_clients: 1
+  batch_type: static
+  cache_prefill: true
+  additional_latency_ms: 50
+client:
+  host: kingpin1.crnch.gatech.edu:9000
+  process_name: client
+  draft_model: Qwen/Qwen3-1.7B
+  dataset: specbench
+  dtype: fp16
+  quantize: "none"
+  reasoning: False
+  sample_req_cnt: 56
+  req_offset: 0
+  max_n_beams: 32
+  max_beam_len: 3
+  max_branch_width: 16
+  max_budget: 32
+  phase_switching: false
+  phase_confidence_threshold: 0.99
+  phase_min_tokens: 10
+  proactive:
+    type: included
+    max_n_beams: 32
+    max_beam_len: 3
+    max_branch_width: 16
+    max_budget: 32
+    confidence_threshold: -0.3
+    max_depth_reduction: 0
+    depth_reduction_mode: single
+    multi_child_limit: null
+    adaptive: true
+  additional_latency_ms: 50
+  max_new_tokens: 512
+  max_request_num: 256
+node:
+  localhost:
+  - device: cuda:0
