@@ -13,14 +13,25 @@
 
 Pipeline이 best baseline (beam=8 proactive) 대비 **+15% 더 빠름**.
 
-### 56q GSM8K + MATH500, +100ms RTT (additional_latency_ms=50), Qwen3-1.7B→14B
+### 56q GSM8K + MATH500, Qwen3-1.7B→14B
 
-| Dataset | BL beam=8 tok/s | Pipeline tok/s | Delta |
-|---|---|---|---|
-| GSM8K (56q) | 29.5 | **33.8** | **+14.7%** |
-| MATH500 (56q) | 32.2 | **38.2** | **+18.7%** |
+**+100ms RTT (additional_latency_ms=50):**
 
-MATH500에서 더 큰 개선 (+18.7%) — acceptance rate가 높아 valid chain이 더 길어짐.
+| Dataset | BL3 | BL8 | Pipeline | vs BL8 |
+|---|---|---|---|---|
+| GSM8K | — | 29.5 | **33.8** | **+14.7%** |
+| MATH500 | — | 32.2 | **38.2** | **+18.7%** |
+
+**+50ms RTT (additional_latency_ms=25):**
+
+| Dataset | BL3 | BL8 | Pipeline | vs BL8 |
+|---|---|---|---|---|
+| GSM8K | 33.4 | 33.3 | **38.8** | **+16.4%** |
+| MATH500 | 35.0 | 35.0 | **42.7** | **+21.8%** |
+
++50ms에서 BL8 ≈ BL3 (proactive 이점 없음 — idle 시간 짧아서). Pipeline gain은 RTT 낮을수록 더 큼 (+16~22% at 50ms vs +15~19% at 100ms).
+
+![Throughput comparison](v26_throughput_rtt_comparison.png)
 
 ### Depth-based gate
 
