@@ -18,6 +18,7 @@ class SpecExecClient:
     # Class-level EMA state — persists across queries (new instance per query)
     _shared_ema_server_rtt = None
     _shared_ema_forward_cost = None
+    _shared_ema_client_wait = None  # EMA of actual client wait (send→recv), includes all latency
     _shared_proactive_time_budget = 20.0  # start small → measure RTT on first step
     _shared_network_overhead = 5.0  # default 5ms, updated when measurable
     _shared_ema_accept_rate = None
@@ -1290,8 +1291,18 @@ class SpecExecClient:
                             self._ema_alpha * avg_forward_cost
                             + (1 - self._ema_alpha) * SpecExecClient._shared_ema_forward_cost
                         )
+                # Budget = client_wait EMA (actual time from send to receive),
+                # not server_rtt which misses send-side latency.
+                # total_wait_ms includes: send_latency + server_e2e + recv_latency + network
+                if SpecExecClient._shared_ema_client_wait is None:
+                    SpecExecClient._shared_ema_client_wait = total_wait_ms
+                else:
+                    SpecExecClient._shared_ema_client_wait = (
+                        self._ema_alpha * total_wait_ms
+                        + (1 - self._ema_alpha) * SpecExecClient._shared_ema_client_wait
+                    )
                 SpecExecClient._shared_proactive_time_budget = (
-                    SpecExecClient._shared_ema_server_rtt * self._safety_margin
+                    SpecExecClient._shared_ema_client_wait * self._safety_margin
                 )
 
         with util.Timing(
