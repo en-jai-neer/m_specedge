@@ -469,6 +469,9 @@ class InferenceController:
         self._resp_pipe = resp_pipe
         self._pipeline_mode = os.environ.get("SPECEDGE_PIPELINED_SERVER", "0") == "1"
 
+        # GPU keepalive: prevent clock drop during idle by running tiny kernels
+        self._gpu_keepalive_enabled = os.environ.get("SPECEDGE_GPU_KEEPALIVE", "0") == "1"
+
         self._tokenizer = util.load_tokenizer(config.target_model)
 
         self._logger.info("Initializing inference controller")
@@ -486,6 +489,9 @@ class InferenceController:
             max_batch_size=config.max_batch_size,
             max_n_beams=self._max_n_beams,
         )
+
+        # GPU keepalive: started in inference loop instead of init
+        # (init runs in mp.Process which has separate CUDA context)
 
         self.k_cache = torch.zeros(
             (
@@ -648,6 +654,19 @@ class InferenceController:
 
     def loop(self):
         self._logger.debug("Starting inference loop")
+        # Start GPU keepalive thread (must be in inference process, same CUDA context)
+        if self._gpu_keepalive_enabled:
+            import threading
+            import time as _ka_time
+            # Use CUDA event-based sleep to keep GPU clock boosted
+            # torch.cuda._sleep blocks SM for N cycles — keeps clock up without real work
+            _cycles = 1_000_000  # ~1ms at 1GHz
+            def _gpu_keepalive():
+                while True:
+                    torch.cuda._sleep(_cycles)
+                    _ka_time.sleep(0.02)
+            threading.Thread(target=_gpu_keepalive, daemon=True).start()
+            self._logger.info("GPU keepalive started (cuda._sleep, 20ms interval)")
         while True:
             if len(self._request_batches) < self._batch_size:
                 while self._check_batch_condition():
@@ -717,15 +736,21 @@ class InferenceController:
                             self._resp_pipe.send(((b"",0,0.0,0,0,b"",False,b"",0), req.client_idx))
                             continue
                         import numpy as np
-                        _gate_vals = np.frombuffer(_pipe_tok[:min(len(_pipe_tok), 16)], dtype=np.int64)
-                        _expected_bonus = int(_gate_vals[1]) if len(_gate_vals) >= 2 else int(_gate_vals[0])
+                        _gate_vals = np.frombuffer(_pipe_tok[:len(_pipe_tok) - (len(_pipe_tok) % 8)], dtype=np.int64)
                         _last = getattr(self, '_inf_last_bonus', {}).get(req.client_idx, None)
                         _actual_bonus = _last[1] if isinstance(_last, tuple) else None
-                        _match = (_actual_bonus is not None and _expected_bonus == _actual_bonus)
+                        # gate_vals = [last_fresh, bonus1, bonus2, ...] — match any bonus
+                        _match = False
+                        if _actual_bonus is not None:
+                            for _gi in range(1, len(_gate_vals)):
+                                if int(_gate_vals[_gi]) == _actual_bonus:
+                                    _match = True
+                                    break
+                        _expected_bonus1 = int(_gate_vals[1]) if len(_gate_vals) >= 2 else 0
                         if not _match:
                             if hasattr(self, '_chain_broken'):
                                 self._chain_broken[req.client_idx] = True
-                            self._result_logger.log({"tree": {"action": "gate_reject", "client": req.client_idx, "expected": _expected_bonus, "actual": _actual_bonus, "n_input": _n_input}})
+                            self._result_logger.log({"tree": {"action": "gate_reject", "client": req.client_idx, "expected": [int(g) for g in _gate_vals[1:]], "actual": _actual_bonus, "n_input": _n_input}})
                             self._resp_pipe.send(((b"",0,0.0,0,0,b"",False,b"",0), req.client_idx))
                             continue
 
@@ -904,6 +929,7 @@ class InferenceController:
             _prof['decode_buf'] = (_time.perf_counter() - _td) * 1000
             _tkv = _time.perf_counter()
 
+        _tkv_sync = _time.perf_counter()
         for batch_idx, req in enumerate(batch):
             if not req.prefill:
                 self._engine._past_key_values.k_cache[:, batch_idx, ...].copy_(
@@ -912,10 +938,10 @@ class InferenceController:
                 self._engine._past_key_values.v_cache[:, batch_idx, ...].copy_(
                     self.v_cache[:, req.client_idx, ...]
                 )
+        _kv_load_ms = (_time.perf_counter() - _tkv_sync) * 1000
 
         if _do_prof:
-            torch.cuda.synchronize(self._device)
-            _prof['kv_load'] = (_time.perf_counter() - _tkv) * 1000
+            _prof['kv_load'] = _kv_load_ms
         _t1 = _time.perf_counter()
 
         for batch_idx, req_idx in prefill_indices:
@@ -1123,6 +1149,8 @@ class InferenceController:
         else:
             # Normal tree forward
             max_actual = max(actual_n_beams_per_batch)
+            # Event timing (no sync — measures actual GPU pipeline performance)
+            _wall_t0 = _time.perf_counter()
             with util.Timing(device=self._device, mode="event") as forward_t:
                 logits = self._engine.forward(
                     input_ids=self._input_ids[:, :max_actual],
@@ -1136,6 +1164,12 @@ class InferenceController:
                     attention_mask=self._attention_mask[:, :, :max_actual, :],
                 )
             forward_elapsed = forward_t.elapsed
+            _wall_elapsed = (_time.perf_counter() - _wall_t0) * 1000
+            _since_last = (_wall_t0 - getattr(self, '_last_fwd_end', _wall_t0)) * 1000
+            self._last_fwd_end = _time.perf_counter()
+            self._logger.info(
+                "FWD: event=%.1f wall=%.1f kv=%.1f gap=%.1f n=%d pipe=%s",
+                forward_elapsed, _wall_elapsed, _kv_load_ms, _since_last, max_actual, self._pipeline_mode)
             if _do_prof:
                 _prof['tree_forward'] = forward_elapsed
                 torch.cuda.synchronize(self._device)

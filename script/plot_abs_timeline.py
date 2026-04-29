@@ -96,6 +96,23 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
     _bs_offsets = [_globalize_abs(bs, pipeline_t0) for bs in bootstraps]
     _as_offsets = [_globalize_abs(s, pipeline_t0) for s in async_steps]
 
+    # Precompute cumulative tokens per query for async_steps
+    _cumtok = {}  # step index -> cumulative tokens for that query
+    _query_tok = {}  # req_idx -> running total
+    _query_boundaries = []  # (time_ms, req_idx) for first step of each query
+    _prev_req = None
+    for i_s, s in enumerate(async_steps):
+        req = s.get('req_idx', 0)
+        n_acc = s.get('num_accepted_tokens', 0)
+        if req not in _query_tok:
+            _query_tok[req] = 0
+            off = _as_offsets[i_s]
+            recv = s['target'].get('abs_recv', 0) + off
+            _query_boundaries.append((recv, req))
+        _query_tok[req] += n_acc
+        _cumtok[i_s] = _query_tok[req]
+        _prev_req = req
+
     # --- Parse server events with edge time ---
     srv_trees = []   # tree events
     srv_targets = [] # verify results
@@ -232,6 +249,14 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
                     color=c, edgecolor='#2E7D32', linewidth=0.8, alpha=0.7)
 
     # === EDGE: Async step blocks ===
+    # Pre-check which steps' fills are wasted:
+    # Fill trees at step i are wasted if the NEXT step (i+1) breaks
+    _fills_wasted = set()
+    for i_s in range(len(async_steps) - 1):
+        next_valid = async_steps[i_s + 1].get('target', {}).get('speculation_valid', True)
+        if not next_valid:
+            _fills_wasted.add(i_s)
+
     for i_s, s in enumerate(async_steps):
         t = s['target']
         off = _as_offsets[i_s]
@@ -247,6 +272,7 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
         bsg_end_s = ms(t.get('abs_bsg_end', 0) + off)
         log_s = ms(t.get('abs_log', 0) + off)
         fill_count = t.get('fill_count', 0)
+        fills_wasted = (i_s in _fills_wasted)
 
         # Process (purple)
         if proc_s > 0.001:
@@ -262,27 +288,44 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
         if not valid and send_s > grow_left + 0.002:
             ax.barh(y_edge, send_s - grow_left, left=grow_left, height=bh,
                     color='#4CAF50', edgecolor='#2E7D32', linewidth=0.8, alpha=0.9)
-        # Build+Send (light purple)
+        # Build+Send (light purple) — fade if fills wasted
         if tree_sent_s > 0 and tree_sent_s - send_s > 0.0005:
             ax.barh(y_edge, tree_sent_s - send_s, left=send_s, height=bh,
-                    color='#CE93D8', edgecolor='#AB47BC', linewidth=0.5, alpha=0.7)
-        # Spec+Grow (green)
+                    color='#CE93D8', edgecolor='#AB47BC', linewidth=0.5,
+                    alpha=0.2 if fills_wasted else 0.7)
+        # Spec+Grow (green) — fade if fills wasted
         if bsg_end_s > tree_sent_s + 0.001:
             ax.barh(y_edge, bsg_end_s - tree_sent_s, left=tree_sent_s, height=bh,
-                    color='#81C784', edgecolor='#2E7D32', linewidth=0.8, alpha=0.8)
-        # Fill trees
+                    color='#81C784', edgecolor='#2E7D32', linewidth=0.8,
+                    alpha=0.2 if fills_wasted else 0.8)
+        # Fill trees — fade if wasted
         if fill_count > 0 and log_s > bsg_end_s:
             fd = (log_s - bsg_end_s) / fill_count
             for fi in range(fill_count):
                 fl = bsg_end_s + fi * fd
                 bp = min(0.005, fd * 0.06)
                 ax.barh(y_edge, bp, left=fl, height=bh,
-                        color='#CE93D8', edgecolor='#AB47BC', linewidth=0.3, alpha=0.5)
+                        color='#CE93D8', edgecolor='#AB47BC', linewidth=0.3,
+                        alpha=0.1 if fills_wasted else 0.5)
                 ax.barh(y_edge, fd - bp, left=fl + bp, height=bh,
-                        color='#81C784', edgecolor='#388E3C', linewidth=0.6, alpha=0.65)
+                        color='#81C784', edgecolor='#388E3C', linewidth=0.6,
+                        alpha=0.15 if fills_wasted else 0.65)
         # Recv marker
         mk, mc = ('^', '#2E7D32') if valid else ('v', '#D32F2F')
         ax.plot(recv_s, y_edge + bh / 2 + 0.08, mk, color=mc, markersize=8, zorder=5)
+        # Cumulative token count above marker
+        if i_s in _cumtok:
+            ax.text(recv_s, y_edge + bh / 2 + 0.22, str(_cumtok[i_s]),
+                    ha='center', va='bottom', fontsize=4.5, color='#333333',
+                    fontweight='bold', zorder=6)
+
+    # === QUERY BOUNDARIES ===
+    for qb_ms, qb_req in _query_boundaries:
+        qb_s = ms(qb_ms)
+        if start_s - 0.5 < qb_s < end_s + 0.5:
+            ax.axvline(x=qb_s, color='#FF9800', linewidth=1.5, linestyle='--', alpha=0.7, zorder=4)
+            ax.text(qb_s + 0.03, 1.55, f'q{qb_req}',
+                    fontsize=7, color='#E65100', fontweight='bold', va='bottom')
 
     # === SERVER: All events from wall-clock ===
     accept_idx = 0
@@ -427,6 +470,28 @@ def plot_baseline(cli_path, out_path, window_s=5.0, start_s=0.0):
     fig, ax = plt.subplots(figsize=(22, 5))
     y_edge, y_srv, bh = 1.0, 0.0, 0.3
 
+    # Pre-check which proactive drafts were actually used
+    proactive_used = set()  # step indices whose proactive draft was consumed
+    for i_s in range(len(steps) - 1):
+        next_t = steps[i_s + 1].get('target', {})
+        if next_t.get('prev_proactive', False):
+            proactive_used.add(i_s)
+
+    # Precompute cumulative tokens per query
+    _bl_cumtok = {}
+    _bl_query_tok = {}
+    _bl_query_boundaries = []
+    for i_s, s in enumerate(steps):
+        req = s.get('req_idx', 0)
+        n_acc = s.get('num_accepted_tokens', 0)
+        if req not in _bl_query_tok:
+            _bl_query_tok[req] = 0
+            off = _bl_offsets[i_s] / 1000
+            av = s['target'].get('abs_after_verify', 0) / 1000 + off
+            _bl_query_boundaries.append((av, req))
+        _bl_query_tok[req] += n_acc
+        _bl_cumtok[i_s] = _bl_query_tok[req]
+
     for i_s, s in enumerate(steps):
         t = s['target']
         off = _bl_offsets[i_s] / 1000  # offset in seconds
@@ -441,13 +506,17 @@ def plot_baseline(cli_path, out_path, window_s=5.0, start_s=0.0):
         if draft_start > end_s: continue
         if after_verify < start_s: continue
 
+        pro_wasted = (i_s not in proactive_used) and proactive_draft > 0.001
+
         if draft_e2e > 0.001:
             color = '#AB47BC' if prev_proactive else '#4CAF50'
+            alpha = 0.25 if (prev_proactive and not t.get('prev_proactive_accepted', True)) else 0.8
             ax.barh(y_edge, draft_e2e, left=draft_start, height=bh,
-                    color=color, edgecolor='none', alpha=0.8)
+                    color=color, edgecolor='none', alpha=alpha)
         if proactive_draft > 0.001:
+            alpha = 0.15 if pro_wasted else 0.6
             ax.barh(y_edge, proactive_draft, left=before_verify, height=bh,
-                    color='#AB47BC', edgecolor='none', alpha=0.6)
+                    color='#AB47BC', edgecolor='none', alpha=alpha)
         # Server: back-calculate symmetric one-way
         rtt = after_verify - before_verify
         ow = (rtt - server_ms / 1000) / 2
@@ -466,6 +535,18 @@ def plot_baseline(cli_path, out_path, window_s=5.0, start_s=0.0):
         if prev_proactive:
             ax.plot(draft_start, y_edge + bh / 2 + 0.08, '^',
                     color='#AB47BC', markersize=6, zorder=5)
+        # Cumulative token count above after_verify
+        if i_s in _bl_cumtok:
+            ax.text(after_verify, y_edge + bh / 2 + 0.14, str(_bl_cumtok[i_s]),
+                    ha='center', va='bottom', fontsize=4.5, color='#333333',
+                    fontweight='bold', zorder=6)
+
+    # === QUERY BOUNDARIES ===
+    for qb_s, qb_req in _bl_query_boundaries:
+        if start_s - 0.5 < qb_s < end_s + 0.5:
+            ax.axvline(x=qb_s, color='#FF9800', linewidth=1.5, linestyle='--', alpha=0.7, zorder=4)
+            ax.text(qb_s + 0.03, 1.55, f'q{qb_req}',
+                    fontsize=7, color='#E65100', fontweight='bold', va='bottom')
 
     ax.set_xlim(start_s - 0.05, end_s)
     ax.set_ylim(-0.5, 1.8)

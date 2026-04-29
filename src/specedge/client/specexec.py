@@ -35,6 +35,8 @@ class SpecExecClient:
         # logging
         self._logger = log.get_logger()
         self._result_logger = log.get_result_logger()
+        self._verbose = os.environ.get("SPECEDGE_VERBOSE", "0") == "1"
+        self._bonus_kv_ready = False
 
         self._logger.debug("Initializing SpecExecClient")
 
@@ -710,7 +712,7 @@ class SpecExecClient:
 
         return fresh_token_ids
 
-    def _grow_tree(self, prefill: bool):
+    def _grow_tree(self, prefill: bool, should_stop=None):
         self._logger.debug("Growing tree")
 
         # draft forward times
@@ -723,6 +725,8 @@ class SpecExecClient:
         _draft_stats_cnt = 0
 
         max_beam_len = self._max_beam_len if not hasattr(self, '_beam_len_override') or self._beam_len_override is None else self._beam_len_override
+
+        # (Bonus KV cache is handled in _build_send_spec before _grow_tree)
         if self._proactive_type == "included" and self._proactive_draft:
             if self._adaptive_proactive:
                 proactive_levels = self._last_actual_proactive_depth
@@ -735,7 +739,14 @@ class SpecExecClient:
         if torch.where(self._tree.status == self._tree.CANDIDATE)[0].numel() == 0:
             max_beam_len = 0
 
+        import time as _time_mod
+        _iter_wall_times = []
         for cnt in range(max_beam_len):
+            _iter_t0 = _time_mod.perf_counter()
+            # Preempt: only stop if a verify result arrived AND it's a break
+            if should_stop is not None and should_stop():
+                self._logger.debug("PREEMPT: grow_tree stopped at depth %d/%d (break detected)", cnt, max_beam_len)
+                break
             self._logger.debug("Growing tree: %d / %d", cnt, max_beam_len)
 
             logits, beam_indices, beam_positions, beam_scores, draft_forward_t = (
@@ -745,8 +756,8 @@ class SpecExecClient:
 
             draft_forward_times.append(draft_forward_t)
 
-            # Track logit statistics (always collect for analysis)
-            if True:
+            # Track logit statistics (skip in pipeline async — 4x .item() CUDA sync per iter)
+            if self._phase_switching or self._dynamic_offload or self._verbose:
                 with torch.no_grad():
                     probs = torch.softmax(logits, dim=-1)  # [n_beams, vocab]
                     top2 = probs.topk(2, dim=-1)
@@ -788,11 +799,13 @@ class SpecExecClient:
                 parent_indices=next_beam_indices,
                 logprobs=beam_logprobs,
             )
+            _iter_wall_times.append((_time_mod.perf_counter() - _iter_t0) * 1000)
 
         if self._tree.end - self._tree.prefix_len >= self._max_budget:
             self._logger.debug("Trimming tree")
             self._trim_by_budget()
 
+        # Cache bonus: forward the deepest CANDIDATE nodes (bonus) to compute
         # Update draft logit statistics
         if _draft_stats_cnt > 0:
             self._last_draft_softmax = _draft_softmax_top1_sum / _draft_stats_cnt
@@ -802,7 +815,7 @@ class SpecExecClient:
             self._cumul_draft_softmax_sum += self._last_draft_softmax
             self._cumul_draft_softmax_cnt += 1
 
-        return {"forward_t": draft_forward_times}
+        return {"forward_t": draft_forward_times, "iter_wall_t": _iter_wall_times}
 
     def _process_candidates(self, warmup: bool):
         self._logger.debug("Processing candidates")
@@ -850,16 +863,17 @@ class SpecExecClient:
         )
         attention_mask = self._tree.amask[..., input_indices, :]
 
-        self._logger.info(
-            "_process_candidates: candidates=%s, input_shape=%s, "
-            "attn_shape=%s, attn_numel=%d, pos=%s, tree.prefix=%d, tree.end=%d",
-            candidate_indices.tolist()[:5],
-            list(input_ids.shape),
-            list(attention_mask.shape),
-            attention_mask.numel(),
-            position_ids[0].tolist()[:5],
-            self._tree.prefix_len, self._tree.end,
-        )
+        if self._verbose:
+            self._logger.info(
+                "_process_candidates: candidates=%s, input_shape=%s, "
+                "attn_shape=%s, attn_numel=%d, pos=%s, tree.prefix=%d, tree.end=%d",
+                candidate_indices.tolist()[:5],
+                list(input_ids.shape),
+                list(attention_mask.shape),
+                attention_mask.numel(),
+                position_ids[0].tolist()[:5],
+                self._tree.prefix_len, self._tree.end,
+            )
 
         with util.Timing(device=self._device, mode=self._draft_forward_time_mode) as t:
             logits = self._engine.forward(
@@ -1052,17 +1066,18 @@ class SpecExecClient:
             cache_seq_indices = torch.where(input_token_map_bool)[0]
             attention_mask = self._tree.amask[..., cache_seq_indices, :]
 
-            self._logger.info(
-                "validate_tree: prefix=%d end=%d n_target=%d n_input=%d "
-                "input_shape=%s cache_seq=%s positions=%s parents=%s gap=%s",
-                self._tree.prefix_len, self._tree.end,
-                target_token_indices.numel(), input_ids.size(-1),
-                list(input_ids.shape),
-                cache_seq_indices.tolist()[:15],
-                position_ids[0].tolist()[:15],
-                target_parent_indices.tolist()[:15],
-                gap_tokens.numel() if gap_tokens is not None else 0,
-            )
+            if self._verbose:
+                self._logger.info(
+                    "validate_tree: prefix=%d end=%d n_target=%d n_input=%d "
+                    "input_shape=%s cache_seq=%s positions=%s parents=%s gap=%s",
+                    self._tree.prefix_len, self._tree.end,
+                    target_token_indices.numel(), input_ids.size(-1),
+                    list(input_ids.shape),
+                    cache_seq_indices.tolist()[:15],
+                    position_ids[0].tolist()[:15],
+                    target_parent_indices.tolist()[:15],
+                    gap_tokens.numel() if gap_tokens is not None else 0,
+                )
 
         # Phase B entry: prepend gap tokens to verify input so server
         # processes gap + tree in a single forward pass (no separate prefill)
@@ -1100,13 +1115,15 @@ class SpecExecClient:
             cache_seq_indices = torch.cat([gap_cache, cache_seq_indices])
             attention_mask = torch.cat([gap_attn, attention_mask], dim=2)
 
-            self._logger.info(
-                "Phase B: merged %d gap + %d tree = %d total input",
-                n_gap, input_ids.size(-1) - n_gap, input_ids.size(-1),
-            )
+            if self._verbose:
+                self._logger.debug(
+                    "Phase B: merged %d gap + %d tree = %d total input",
+                    n_gap, input_ids.size(-1) - n_gap, input_ids.size(-1),
+                )
 
-        self._logger.info("validate_tree: input_ids shape=%s, tree.end=%s, tree.prefix_len=%s",
-                          input_ids.shape, self._tree.end, self._tree.prefix_len)
+        if self._verbose:
+            self._logger.debug("validate_tree: input_ids shape=%s, tree.end=%s, tree.prefix_len=%s",
+                              input_ids.shape, self._tree.end, self._tree.prefix_len)
 
         with util.Timing(device=self._device, mode=self._target_time_mode) as wait_t:
             prefix = self._prompt if prefill else None
@@ -1792,11 +1809,12 @@ class SpecExecClient:
         cache_seq_indices = torch.where(input_token_map_bool)[0]
         attention_mask = self._tree.amask[..., cache_seq_indices, :]
 
-        self._logger.info(
-            "ASYNC: build_verify n_target=%d n_input=%d prefix=%d end=%d",
-            target_token_indices.numel(), input_ids.size(-1),
-            self._tree.prefix_len, self._tree.end,
-        )
+        if self._verbose:
+            self._logger.debug(
+                "ASYNC: build_verify n_target=%d n_input=%d prefix=%d end=%d",
+                target_token_indices.numel(), input_ids.size(-1),
+                self._tree.prefix_len, self._tree.end,
+            )
 
         # Clone metadata for later postprocess (tree will be modified by speculation)
         metadata = {
@@ -1980,28 +1998,58 @@ class SpecExecClient:
         return spec_info
 
     def _check_speculation(self, spec_info, actual_fresh, actual_bonus):
-        """Check if our speculative accept matches the actual server result.
+        """Check if fill tree chain is still valid after server result.
 
-        Returns True if tree_N+1 (built after speculation) is valid.
+        Only checks BONUS match (like baseline proactive). The server may
+        accept a different path through the tree than spec_accept predicted,
+        but as long as the bonus (next token) matches the fill tree's root,
+        the fill chain can continue. Fill trees are server-verified anyway.
         """
-        # DEBUG: force always-rollback to isolate correctness bug
         if os.environ.get("SPECEDGE_NO_SPEC", "0") == "1":
             return False
 
         predicted_fresh = spec_info["predicted_fresh"]
         predicted_bonus = spec_info.get("predicted_bonus", None)
-
-        # Must match: same fresh tokens AND same bonus
-        if predicted_fresh.numel() != actual_fresh.numel():
-            return False
-        if predicted_fresh.numel() > 0 and not (predicted_fresh == actual_fresh).all():
-            return False
-
-        # Check bonus: our predicted bonus must match server's actual bonus
         if predicted_bonus is None:
             return False
-        if predicted_bonus.item() != actual_bonus[0].item():
+
+        # Must have at least 1 accepted token — otherwise prefix doesn't advance
+        if actual_fresh.numel() == 0:
             return False
+
+        fresh_match = (predicted_fresh.numel() == actual_fresh.numel() and
+                       (predicted_fresh.numel() == 0 or (predicted_fresh == actual_fresh).all()))
+        bonus_match = (predicted_bonus.item() == actual_bonus[0].item())
+
+        # Top-K fallback: if top-1 miss, check extras
+        if not bonus_match:
+            for i, extra in enumerate(spec_info.get("predicted_bonus_extras", [])):
+                if extra is not None and extra.item() == actual_bonus[0].item():
+                    bonus_match = True
+                    self._logger.info(
+                        "SPEC_TOPK_MATCH: top-1 miss but top-%d hit! pred1=%d actual=%d n_acc=%d",
+                        i + 2, predicted_bonus.item(), actual_bonus[0].item(),
+                        actual_fresh.numel() + 1,
+                    )
+                    break
+
+        if not bonus_match:
+            if self._logger.isEnabledFor(20):  # INFO
+                self._logger.info(
+                    "SPEC_MISS: bonus_match=%s pred_bonus=%d actual_bonus=%d n_acc=%d",
+                    bonus_match,
+                    predicted_bonus.item(), actual_bonus[0].item(),
+                    actual_fresh.numel() + 1,
+                )
+            return False
+
+        if not fresh_match:
+            if self._verbose:
+                self._logger.debug(
+                    "SPEC_SOFT_VALID: fresh differ but bonus match! pred_fresh=%s actual_fresh=%s bonus=%d",
+                    predicted_fresh.tolist()[:5], actual_fresh.tolist()[:5],
+                    predicted_bonus.item(),
+                )
 
         return True
 
@@ -2078,13 +2126,14 @@ class SpecExecClient:
                     attention_mask=fwd_attn,
                 )
 
-        self._logger.info(
-            "ASYNC: rollback spec failed. predicted=%d actual=%d match=%d "
-            "new_prefix=%d valid_kv=%d fwd=%d",
-            predicted_fresh.numel(), n_actual, n_match,
-            new_prefix_len, valid_len,
-            max(0, new_prefix_len - 1 - valid_len),
-        )
+        if self._verbose:
+            self._logger.debug(
+                "ASYNC: rollback spec failed. predicted=%d actual=%d match=%d "
+                "new_prefix=%d valid_kv=%d fwd=%d",
+                predicted_fresh.numel(), n_actual, n_match,
+                new_prefix_len, valid_len,
+                max(0, new_prefix_len - 1 - valid_len),
+            )
 
     async def _generate_continuous_async(self, req_idx: int):
         """Interleaved async draft loop — GPU never idles.
@@ -2112,10 +2161,14 @@ class SpecExecClient:
         _ema_accepted = None   # EMA of accepted tokens per step
         _adaptive_beam_len = self._max_beam_len  # dynamic beam length (1..5)
         _max_adaptive_beam = int(os.environ.get("SPECEDGE_MAX_ADAPTIVE_BEAM", "0"))  # 0=disabled (fixed beam from config)
+        _break_beam = int(os.environ.get("SPECEDGE_BREAK_BEAM", "0"))  # 0=disabled; >0: use smaller beam after break
+        _chain_max_beam = int(os.environ.get("SPECEDGE_CHAIN_MAX_BEAM", "0"))  # 0=disabled; >0: grow beam during valid chain
+        _chain_grow_threshold = int(os.environ.get("SPECEDGE_CHAIN_GROW_THRESHOLD", "0"))  # below: +2, above: +1
+        _chain_beam = self._max_beam_len  # current chain beam (starts at config default)
 
         async def _build_send_spec(gate_token=None):
             """Build verify request from current tree, send, spec_accept, grow next."""
-            nonlocal _ema_build_time, _adaptive_depth, _adaptive_beam_len
+            nonlocal _ema_build_time, _adaptive_depth, _adaptive_beam_len, _chain_beam
             _bt0 = _time.perf_counter()
             task, metadata = self._build_verify_request(req_idx, pipeline_token_id=gate_token)
             _t_sent = _time.perf_counter()
@@ -2144,13 +2197,39 @@ class SpecExecClient:
                 )[0]
                 _t_grow0 = _time.perf_counter()
                 if candidates.numel() > 0:
-                    self._beam_len_override = _adaptive_beam_len
+                    self._beam_len_override = _chain_beam if _chain_max_beam > 0 else _adaptive_beam_len
                     # Run grow_tree in executor so event loop stays responsive
                     # during GPU-heavy draft forward passes (GIL released by CUDA).
                     # This lets gRPC response callbacks fire → task.done() updates.
                     _loop = asyncio.get_event_loop()
-                    await _loop.run_in_executor(None, self._grow_tree, False)
+                    # Preempt only on BREAK: peek at gate_bytes bonus vs predicted
+                    # Must use the PENDING result's spec_info, not current fill's
+                    _preempt_enabled = os.environ.get("SPECEDGE_PREEMPT", "1") == "1"
+                    def _is_pending_break():
+                        if not pending or not pending[0][0].done():
+                            return False
+                        _, _, _pend_spec, _ = pending[0]
+                        _pred = _pend_spec.get("predicted_bonus")
+                        if _pred is None:
+                            return True  # no prediction → treat as break
+                        try:
+                            _res = pending[0][0].result()
+                            _gb = _res[7] if len(_res) > 7 else b""
+                            if len(_gb) >= 16:
+                                import numpy as _np
+                                _srv_bonus = int(_np.frombuffer(_gb[8:16], dtype=_np.int64)[0])
+                                if _srv_bonus == int(_pred.item()):
+                                    return False  # top-1 match, not a break
+                                for _extra in _pend_spec.get("predicted_bonus_extras", []):
+                                    if _extra is not None and _srv_bonus == int(_extra.item()):
+                                        return False  # top-K match, not a break
+                                return True  # no match = break
+                        except Exception:
+                            pass
+                        return False
+                    _grow_result = await _loop.run_in_executor(None, self._grow_tree, False, _is_pending_break if _preempt_enabled else None)
                     self._beam_len_override = None
+                    metadata["_iter_wall_t"] = _grow_result.get("iter_wall_t", []) if _grow_result else []
                 metadata["_grow_ms"] = (_time.perf_counter() - _t_grow0) * 1000
                 self._find_predicted_bonus(spec_info)
             metadata["_bsg_end_abs"] = (_time.perf_counter() - _t0) * 1000
@@ -2240,7 +2319,7 @@ class SpecExecClient:
             # Gate (empty response from server — tree_1 was skipped by server)
             if result[0].numel() == 0:
                 _gate_skip_events.append((_recv_abs, meta.get("_send_abs", 0)))
-                self._logger.info("ASYNC: gate skip at abs=%.0f (sent=%.0f)", _recv_abs, meta.get("_send_abs", 0))
+                self._logger.debug("ASYNC: gate skip at abs=%.0f (sent=%.0f)", _recv_abs, meta.get("_send_abs", 0))
                 epoch += 1
                 # Reset tree to confirmed prefix, rebuild pipeline
                 _c = self._prefix_tokens.numel()
@@ -2252,7 +2331,7 @@ class SpecExecClient:
                 self._tree._init_attention_mask()
                 # Rebuild full pipeline
                 if not eos_flag and self._prefix_tokens.numel() < max_total:
-                    self._beam_len_override = _adaptive_beam_len
+                    self._beam_len_override = _chain_beam if _chain_max_beam > 0 else _adaptive_beam_len
                     self._grow_tree(prefill=False)
                     self._beam_len_override = None
                     task, meta, spec = await _build_send_spec()
@@ -2302,23 +2381,40 @@ class SpecExecClient:
 
             _t_rollback_ms = 0
             if speculation_valid:
-                output_tokens = actual_fresh
-                n_accepted = actual_fresh.numel()  # no bonus in output
+                output_tokens = torch.cat([actual_fresh, bonus_token], dim=0)
+                # Skip tokens already in prefix (overlap from previous step's bonus)
+                _already_confirmed = self._prefix_tokens.numel() - spec.get("orig_prefix_len", self._prefix_tokens.numel())
+                if _already_confirmed > 0:
+                    output_tokens = output_tokens[_already_confirmed:]
+                n_accepted = output_tokens.numel()
             else:
                 output_tokens = torch.cat([actual_fresh, bonus_token], dim=0)
+                _already_confirmed = self._prefix_tokens.numel() - spec.get("orig_prefix_len", self._prefix_tokens.numel())
+                if _already_confirmed > 0:
+                    output_tokens = output_tokens[_already_confirmed:]
+                n_accepted = output_tokens.numel()
                 epoch += 1
                 _t_rb0 = _time.perf_counter()
                 self._rollback_speculation(spec, actual_fresh, bonus_token)
                 _t_rollback_ms = (_time.perf_counter() - _t_rb0) * 1000
                 pending.clear()
 
+            # Chain-aware dynamic beam: grow on valid, reset on break
+            if _chain_max_beam > 0:
+                if speculation_valid:
+                    _step = 2 if _chain_beam < _chain_grow_threshold else 1
+                    _chain_beam = min(_chain_beam + _step, _chain_max_beam)
+                else:
+                    _chain_beam = _break_beam if _break_beam > 0 else self._max_beam_len
+
             # Output tokens
             _pre_len = self._prefix_tokens.numel()
             _tree_plen = self._tree.prefix_len
-            self._logger.info("OUTPUT: pre_prefix=%d tree_prefix=%d output_len=%d valid=%s n_accepted=%d",
-                              _pre_len, _tree_plen, output_tokens.numel(), speculation_valid, n_accepted)
-            if output_tokens.numel() > 0:
-                self._logger.info("OUTPUT_TOKENS: first=%d last=%d", output_tokens[0].item(), output_tokens[-1].item())
+            if self._verbose:
+                self._logger.debug("OUTPUT: pre_prefix=%d tree_prefix=%d output_len=%d valid=%s n_accepted=%d",
+                                  _pre_len, _tree_plen, output_tokens.numel(), speculation_valid, n_accepted)
+                if output_tokens.numel() > 0:
+                    self._logger.debug("OUTPUT_TOKENS: first=%d last=%d", output_tokens[0].item(), output_tokens[-1].item())
             self._prefix_tokens = torch.cat(
                 [self._prefix_tokens, output_tokens.unsqueeze(0)], dim=-1
             )
@@ -2346,14 +2442,20 @@ class SpecExecClient:
             if not eos_flag and self._prefix_tokens.numel() < max_total:
                 if not speculation_valid:
                     # Break: grow fresh tree from confirmed prefix
+                    # Use smaller beam after break for faster recovery
                     _t_grow_fresh0 = _time.perf_counter()
-                    self._beam_len_override = _adaptive_beam_len
+                    _break_bl = _chain_beam if _chain_max_beam > 0 else (_break_beam if _break_beam > 0 else _adaptive_beam_len)
+                    self._beam_len_override = _break_bl
                     self._grow_tree(prefill=False)
                     self._beam_len_override = None
                     _grow_fresh_ms = (_time.perf_counter() - _t_grow_fresh0) * 1000
-                    self._logger.info("BREAK_TIMING: recv_abs=%.0f rollback=%.1fms grow_fresh=%.1fms total_before_send=%.1fms",
-                                      _recv_abs, _t_rollback_ms, _grow_fresh_ms,
-                                      (_time.perf_counter() - _recv_time) * 1000)
+                    # Reset chain beam to default after grow_fresh — fills use full beam immediately
+                    if _chain_max_beam > 0:
+                        _chain_beam = self._max_beam_len
+                    if self._verbose:
+                        self._logger.debug("BREAK_TIMING: recv_abs=%.0f rollback=%.1fms grow_fresh=%.1fms total_before_send=%.1fms",
+                                          _recv_abs, _t_rollback_ms, _grow_fresh_ms,
+                                          (_time.perf_counter() - _recv_time) * 1000)
 
                 # Send first tree: server-reported gate (accurate) or no gate (after break fresh)
                 _gate = _gate_tok if speculation_valid else None
@@ -2361,9 +2463,10 @@ class SpecExecClient:
                 pending.append((task, meta, spec, epoch))
                 _first_tree_meta = meta
                 if not speculation_valid:
-                    self._logger.info("BREAK_SENT: fresh_tree_abs=%.0f (%.1fms after recv)",
-                                      (_time.perf_counter() - _t0) * 1000,
-                                      (_time.perf_counter() - _recv_time) * 1000)
+                    if self._verbose:
+                        self._logger.debug("BREAK_SENT: fresh_tree_abs=%.0f (%.1fms after recv)",
+                                          (_time.perf_counter() - _t0) * 1000,
+                                          (_time.perf_counter() - _recv_time) * 1000)
 
                 # Fill speculation chain to target depth (all trees use predicted gate)
                 _cur_pending = sum(1 for *_, e in pending if e == epoch)
@@ -2397,6 +2500,7 @@ class SpecExecClient:
                     "phase": "async", "speculation_valid": speculation_valid,
                     "adaptive_depth": _adaptive_depth,
                     "adaptive_beam_len": _adaptive_beam_len,
+                    "chain_beam": _chain_beam if _chain_max_beam > 0 else None,
                     "ema_build_ms": _ema_build_time,
                     "ema_actual_rtt_ms": _ema_actual_rtt,
                     "ema_accepted": _ema_accepted,
@@ -2405,9 +2509,11 @@ class SpecExecClient:
                     "rollback_ms": _t_rollback_ms,
                     "send_fill_ms": _t_send_fill_ms,
                     "fill_count": _fill_count,
+                    "break_beam": _break_beam if (not speculation_valid and _break_beam > 0) else None,
                     "build_ms": meta.get("_build_ms", 0),
                     "spec_ms": meta.get("_spec_ms", 0),
                     "grow_ms": meta.get("_grow_ms", 0),
+                    "iter_wall_t": meta.get("_iter_wall_t", []),
                     "abs_recv": _recv_abs,
                     "abs_process_start": _process_start_abs,
                     "abs_send_start": _send_phase_start_abs,
@@ -2432,21 +2538,38 @@ class SpecExecClient:
         self._logger.info("ASYNC: finished req_idx=%d, steps=%d, eos=%s", req_idx, step_idx, eos_flag)
 
     def _find_predicted_bonus(self, spec_info):
-        """Find and store predicted bonus from speculative tree."""
+        """Find and store predicted bonus (top-K) from speculative tree."""
+        _max_bonus_k = int(os.environ.get("SPECEDGE_BONUS_K", "2"))
         spec_prefix = self._tree.prefix_len
         depth1_mask = (self._tree.parents[spec_prefix:self._tree.end] == spec_prefix - 1)
         if depth1_mask.any():
             child_indices = torch.where(depth1_mask)[0] + spec_prefix
-            best_child = child_indices[self._tree.logprobs[child_indices].argmax()]
-            spec_info["predicted_bonus"] = self._tree.tokens[best_child].clone()
-            # Gate token: pack (last_fresh, bonus) for robust server gate check
+            logprobs = self._tree.logprobs[child_indices]
+            k = min(_max_bonus_k, child_indices.numel())
+            topk_lp, topk_local = logprobs.topk(k)
+            topk_children = child_indices[topk_local]
+
+            # Primary bonus = top-1
+            spec_info["predicted_bonus"] = self._tree.tokens[topk_children[0]].clone()
+            # Additional bonus candidates
+            spec_info["predicted_bonus_extras"] = [
+                self._tree.tokens[topk_children[i]].clone() for i in range(1, k)
+            ]
+
+            # Mark all top-K children as CANDIDATE so _grow_tree grows all branches
+            for child in topk_children:
+                self._tree.status[child] = self._tree.CANDIDATE
+
+            # Gate token: pack (last_fresh, bonus1, ..., bonusK) for server gate check
             predicted_fresh = spec_info.get("predicted_fresh")
             last_fresh = predicted_fresh[-1].item() if predicted_fresh is not None and predicted_fresh.numel() > 0 else 0
-            bonus_val = self._tree.tokens[best_child].item()
             import numpy as np
-            self._last_predicted_bonus = np.array(
-                [last_fresh, bonus_val], dtype=np.int64
-            ).tobytes()  # 16 bytes: [last_fresh, bonus]
+            gate_arr = [last_fresh] + [self._tree.tokens[topk_children[i]].item() for i in range(k)]
+            # Pad to at least 3 elements for backward compat (24 bytes min)
+            while len(gate_arr) < 3:
+                gate_arr.append(0)
+            self._last_predicted_bonus = np.array(gate_arr, dtype=np.int64).tobytes()
         else:
             spec_info["predicted_bonus"] = None
+            spec_info["predicted_bonus_extras"] = []
             self._last_predicted_bonus = None

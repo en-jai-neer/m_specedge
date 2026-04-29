@@ -302,7 +302,7 @@ def load_dataset(
             return questions
 
         # Benchmark datasets
-        if name.lower() in ("mmlu_pro", "math500", "gsm8k", "humaneval", "ifeval"):
+        if name.lower() in ("mmlu_pro", "math500", "gsm8k", "humaneval", "ifeval", "aime24", "aime25", "gpqa_diamond"):
             return _load_benchmark_dataset(name.lower(), model_name, reasoning)
 
         file_path = f"data/{dataset_name}.json"
@@ -413,6 +413,47 @@ def _load_benchmark_dataset(
                 "instruction_ids": item.get("instruction_id_list", []),
             }
 
+    elif name == "gpqa_diamond":
+        ds = hf_load_dataset("Idavidrein/gpqa", "gpqa_diamond", split="train")
+        choices = "ABCD"
+        for i, item in enumerate(ds):
+            options = [item.get(f"Incorrect Answer {j}", "") for j in range(1, 4)]
+            options.insert(0, item.get("Correct Answer", ""))
+            # Shuffle options deterministically based on index
+            import hashlib
+            seed = int(hashlib.md5(str(i).encode()).hexdigest(), 16) % (2**32)
+            import random as _rng
+            r = _rng.Random(seed)
+            order = list(range(len(options)))
+            r.shuffle(order)
+            correct_idx = order.index(0)
+            shuffled = [options[j] for j in order]
+            option_text = "\n".join(f"{choices[j]}. {opt}" for j, opt in enumerate(shuffled))
+            prompt = (
+                f"Answer the following multiple choice question. "
+                f"Reply with ONLY the letter of the correct answer.\n\n"
+                f"Question: {item['Question']}\n{option_text}\n\nAnswer: /no_think"
+            )
+            questions.append(_format_prompt(prompt, _tokenizer, reasoning))
+            BENCHMARK_ANSWERS[i] = {
+                "type": "gpqa_diamond",
+                "answer": choices[correct_idx],
+            }
+
+    elif name in ("aime24", "aime25"):
+        ds = hf_load_dataset("Maxwell-Jia/AIME_2024", split="train")
+        for i, item in enumerate(ds):
+            prompt = (
+                f"Solve the following math problem. "
+                f"Give your final answer as a single integer.\n\n"
+                f"Problem: {item['Problem']}\n\nAnswer: /no_think"
+            )
+            questions.append(_format_prompt(prompt, _tokenizer, reasoning))
+            BENCHMARK_ANSWERS[i] = {
+                "type": "aime",
+                "answer": str(item["Answer"]).strip(),
+            }
+
     return questions
 
 
@@ -508,6 +549,31 @@ def score_benchmark_answer(req_idx: int, response: str) -> dict | None:
                     if "{" not in response:
                         passed = False
         return {"correct": passed, "type": "ifeval"}
+
+    elif gt["type"] == "gpqa_diamond":
+        resp = response.strip().upper()
+        pred = None
+        for pattern in [
+            r'ANSWER IS\s*\(?([A-D])\)?',
+            r'ANSWER:\s*\(?([A-D])\)?',
+            r'\(([A-D])\)',
+            r'^([A-D])[\.\\s,]',
+            r'^([A-D])$',
+        ]:
+            m = _re.search(pattern, resp)
+            if m:
+                pred = m.group(1)
+                break
+        if pred is None:
+            pred = resp[:1] if resp else ""
+        return {"correct": pred == gt["answer"], "type": "gpqa_diamond",
+                "pred": pred, "answer": gt["answer"]}
+
+    elif gt["type"] == "aime":
+        numbers = _re.findall(r"-?\d+", response)
+        pred = numbers[-1] if numbers else response.strip()
+        return {"correct": str(pred).strip() == str(gt["answer"]).strip(),
+                "type": "aime", "pred": pred, "answer": gt["answer"]}
 
     return None
 

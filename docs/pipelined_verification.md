@@ -95,6 +95,215 @@ Budget fix 후 BL12가 pipeline보다 +6.5% 빠름. Pipeline은 beam_len=3으로
 
 **Result**: 응답 감지가 1 tree 빨라짐 → fill loop에서 불필요한 tree build 1회 절약 → +10% throughput.
 
+### Preemptible Tree Build (2026-04-28)
+
+**Problem**: `_grow_tree`가 blocking — beam_len iterations 동안 서버 결과가 와도 처리 불가. Break 발생 시 불필요한 tree build 지속.
+
+**Fix**: `_grow_tree`에 `should_stop` callback 추가. 매 draft forward마다 pending result를 peek해서 **break일 때만** build 중단. Gate_bytes의 bonus token과 predicted_bonus를 비교하여 break 여부 판별.
+
+```python
+# _grow_tree: 매 depth마다 break 체크
+for cnt in range(max_beam_len):
+    if should_stop is not None and should_stop():  # break detected
+        break
+    self._process_candidates(prefill)
+    ...
+```
+
+**Break-only peek**: `pending[0]`의 result gate_bytes[8:16] (server bonus) vs spec_info predicted_bonus 비교. Valid result에는 preempt 안 함 → avg_acc 변화 없음.
+
+**Results (5q GSM8K, +100ms RTT, preempt ON):**
+
+| Beam | tok/s | avg_acc | break% | median interval |
+|------|-------|---------|--------|----------------|
+| 3 | 34.9 | 3.18 | 22.8% | 55ms |
+| 4 | 35.3 | 4.15 | 29.2% | 72ms |
+| **5** | **35.4** | 4.99 | 34.3% | 88ms |
+| 8 | 32.4 | 6.85 | 48.0% | 139ms |
+
+Beam=5 optimal. Beam 커질수록 break rate 증가 (22.8→48%).
+
+**Preempt ON vs OFF (beam=8, 5q):**
+
+| | tok/s | avg_acc | preempts |
+|---|---|---|---|
+| Preempt OFF | 26.4 | 6.85 | 0 |
+| **Preempt ON** | **32.4** | 6.85 | 71 |
+
+**+22.7%** throughput, avg_acc 동일.
+
+**56q Beam=5 Preempt vs Baseline:**
+
+| Config | tok/s | avg_acc | steps | accuracy |
+|---|---|---|---|---|
+| Baseline BL12 | 37.5 | 6.83 | 2122 | 52/56 |
+| **Pipe b5 preempt** | **37.7** | 5.06 | 2875 | 52/56 |
+
+Pipeline이 **baseline을 처음으로 넘음** (+0.5%). Preempt 없이는 36.6 tok/s였으니 preempt로 +3%.
+
+#### Timeline (56q, beam=5 preempt, +100ms RTT)
+
+**Early (0-5s):**
+
+Baseline:
+![BL early](timeline_bl_preempt_early.png)
+
+Pipeline:
+![Pipe early](timeline_pipe_preempt_early.png)
+
+**Mid (200-205s):**
+
+Baseline:
+![BL mid](timeline_bl_preempt_mid.png)
+
+Pipeline:
+![Pipe mid](timeline_pipe_preempt_mid.png)
+
+**Late (360-365s):**
+
+Baseline:
+![BL late](timeline_bl_preempt_late.png)
+
+Pipeline:
+![Pipe late](timeline_pipe_preempt_late.png)
+
+### Throughput Analysis: Pipeline vs Baseline
+
+**Why pipeline matches baseline despite smaller trees:**
+
+Pipeline beam=5의 step interval은 25% 빠르지만 (141ms vs 186ms), tok/step이 26% 적음 (5.06 vs 6.83) → 상쇄.
+
+| | Step interval | Tok/step | Throughput |
+|---|---|---|---|
+| Baseline | 186ms | 6.83 | 37.5 tok/s |
+| Pipeline | 141ms | 5.06 | 37.7 tok/s |
+
+Pipeline의 이론적 최대 (0% break): 55 tok/s (+47% over BL).
+Break rate ~30% (bonus mismatch)가 주요 bottleneck.
+
+**Wasted edge work:**
+
+| | Baseline | Pipeline |
+|---|---|---|
+| Useful edge | 58.9% | 72.0% |
+| Wasted edge | 34.7% | 27.0% |
+
+Pipeline이 edge를 더 효율적으로 사용하지만, break 시 RTT hiding을 잃어 recovery gap 발생.
+
+### Top-K Bonus Speculation (2026-04-28)
+
+**Problem**: Break rate ~30% (bonus mismatch)가 pipeline throughput 제한. 분석: break 시 n_acc=6 (tree 전체 accept)인 경우가 대부분 — bonus token 예측만 틀림. 4연속 break도 발생.
+
+**Fix**: `_find_predicted_bonus`에서 top-1 대신 **top-K** bonus 후보 선택. Fill tree에 K개 branch를 동시에 성장. Server gate check도 K개 중 하나만 매치하면 accept. `SPECEDGE_BONUS_K` 환경변수로 K 조절.
+
+**5q Beam=5 Sweep (K=1,2,3,4):**
+
+| K | tok/s | avg_acc | break% | topk_hits |
+|---|-------|---------|--------|-----------|
+| 1 | 35.4 | 4.99 | 34.3% | 0 |
+| **2** | **35.9** | 4.89 | **30.8%** | 8 |
+| 3 | 34.3 | 4.84 | 33.3% | 16 |
+| 4 | 34.2 | 4.81 | 32.5% | 17 |
+
+**K=2 optimal.** K≥3은 topk_hits 증가하지만 budget이 branch에 분산 → avg_acc 하락으로 상쇄.
+
+**56q Partial (27/56q, server crashed mid-run):**
+
+| Config | tok/s | topk_hits | accuracy |
+|---|---|---|---|
+| Baseline BL12 | 37.5 | — | 52/56 |
+| Pipe b5 K=2 | 38.0 | 51 | 25/27 |
+
+**56q Full Results (+100ms RTT, K=2, preempt ON, logit stats skip + bonus output fix):**
+
+| Dataset | Baseline BL12 | Pipe b5 | Delta | Pipe b7 | Delta |
+|---|---|---|---|---|---|
+| **GSM8K** (56q) | 36.3 | **38.4** | **+6.0%** | 37.4 | +3.1% |
+| **MATH500** (56q) | 42.7 | **43.4** | **+1.7%** | 42.2 | -1.1% |
+| **SpecBench** (32q) | 23.2 | **24.0** | **+3.3%** | 21.9 | -5.8% |
+
+**Beam=5가 전 dataset에서 baseline을 넘김.** Beam=7은 GSM8K에서만 이기고 MATH500/SpecBench에서 밀림 (break rate 높아서).
+
+이전 대비 개선 (beam=5): GSM8K 36.9→38.4 (+4%), MATH500 43.0→43.4 (+1%), SpecBench 23.0→24.0 (+4%). Logit stats 제거 + bonus output fix 효과.
+
+**MMLU-Pro (56q, +100ms RTT):**
+
+| Config | tok/s | Accuracy | avg_acc |
+|---|---|---|---|
+| BL12 | 24.0 | 25/56 (45%) | 7.53 |
+| **Pipe b5** | **24.4 (+1.7%)** | **25/56 (45%)** | 4.40 |
+
+MMLU-Pro는 multiple choice (짧은 답변). Draft model (1.7B) accuracy 45% — reasoning benchmark에서 draft quality가 낮아 break rate 높음. Throughput 차이 미미.
+
+**Accuracy Summary (전 dataset):**
+
+| Dataset | BL12 | Pipe b5 | Pipe b7 |
+|---|---|---|---|
+| GSM8K | 52/56 (93%) | 52/56 (93%) | 52/56 (93%) |
+| MATH500 | 43/56 (77%) | 42/56 (75%) | 42/56 (75%) |
+| MMLU-Pro | 25/56 (45%) | 25/56 (45%) | — |
+
+Pipeline accuracy = baseline (1-2개 차이는 non-determinism).
+
+### Logit Stats Overhead 제거 (2026-04-28)
+
+**Problem**: `_grow_tree` 매 iteration에서 `torch.softmax` + `topk` + 4× `.item()` (CUDA sync) 실행 → ~0.8ms/fwd overhead. Baseline proactive는 `proactive.py`의 별도 loop에서 이 stats 없이 실행 → per-fwd 15.2ms. Pipeline은 16.0ms.
+
+**Fix**: `phase_switching`/`dynamic_offload`/`verbose` 아닐 때 stats skip. 조건: `if self._phase_switching or self._dynamic_offload or self._verbose:`
+
+**Result**: Pipeline per-fwd **16.0→15.2ms** (baseline과 동일). Chain에서 60 fwd GPU time: 912ms (둘 다 동일).
+
+### Bonus Output Fix (2026-04-28)
+
+**Problem**: Valid fill에서 server bonus를 output에 안 넣음 (`output_tokens = actual_fresh` only). Baseline은 매 step bonus 포함 (10 tok = 9 tree + 1 bonus).
+
+**Fix**: `output_tokens = cat([actual_fresh, bonus_token])` + overlap skip (이전 step에서 이미 output한 bonus 중복 방지).
+
+**Result**: Chain 시작 fill에서 +1 tok (6 instead of 5). 전체 +3% (5q test).
+
+### Beam Length Sweep (5q GSM8K, +100ms RTT, nostats + bonus fix + K=2)
+
+| Beam | tok/s | break% | avg_acc | grow_ms |
+|---|---|---|---|---|
+| 3 | 32.9 | 28% | 3.21 | 44ms |
+| 4 | 35.5 | 29% | 4.14 | 55ms |
+| **5** | **35.3** | 36% | 5.02 | 77ms |
+| 6 | 34.8 | 39% | 5.68 | 85ms |
+| **7** | **36.2** | 43% | 6.72 | 91ms |
+| 8 | 31.6 | 51% | 6.74 | 89ms |
+| 9 | 31.9 | 53% | 7.59 | 100ms |
+
+**5q에서 Beam=7 optimal** (36.2 tok/s). Beam≥8에서 break 50%+ → throughput 급락.
+
+**56q에서는 Beam=5가 최고** (38.4 tok/s). Beam=7 56q = 37.4 tok/s (break=38%). 5q→56q에서 beam=7 성능 하락 — query 다양성이 높아지면 deeper tree의 break 비용 증가.
+
+| Config | GSM8K 56q tok/s | vs BL12 |
+|---|---|---|
+| Pipe beam=5 | **38.4** | **+2.4%** |
+| Pipe beam=7 | 37.4 | -0.3% |
+| BL12 | 37.5 | — |
+
+### Forward Efficiency Analysis (2026-04-28)
+
+**Both baseline and pipeline have exactly 1.0 tok/fwd.** Baseline proactive: `_get_best_bonus_token_candidate`(1 fwd) + `draft()`(9 fwd) = 10 fwd → 10 tok. Pipeline fill: `_grow_tree`(5 fwd) → 5 tok.
+
+**Per-fwd time after stats fix**: 15.2ms (both identical). Chain에서 GPU time/tok는 동일. 차이는 per-fill overhead (2.5ms: spec_accept + build_verify) × fill 수.
+
+**Old specbench baseline comparison (RTT +100ms, 32q):**
+
+| Version | tok/s | Notes |
+|---|---|---|
+| v26 BL12 (current) | 23.2 | proactive budget fix |
+| Old ext_lat50_nooff | 21.9 | before budget fix |
+| Old dynbudget_lat50 | 22.1 | dynamic budget |
+| **Improvement** | **+5.9%** | budget fix effect |
+
+**구현 변경 (4 files):**
+1. `specexec.py:_find_predicted_bonus` — top-K 선택, K개 CANDIDATE 마킹, gate token [last_fresh, bonus1, ..., bonusK]
+2. `specexec.py:_check_speculation` — top-K 중 하나라도 매치하면 valid
+3. `specexec.py:_is_pending_break` — preempt peek에서 K개 모두 체크
+4. `grpc.py` gate check — variable-length gate token, any bonus match → accept
+
 ---
 
 ## 개념

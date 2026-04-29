@@ -82,6 +82,9 @@ def main(config_file: str):
     offload_threshold = config["client"].get("offload_threshold", 1.5)
     phase_allow_return = config["client"].get("phase_allow_return", False)
     phase_max_edge_tokens = config["client"].get("phase_max_edge_tokens", 0)
+    break_beam_len = config["client"].get("break_beam_len", 0)
+    chain_max_beam_len = config["client"].get("chain_max_beam_len", 0)
+    chain_grow_threshold = config["client"].get("chain_grow_threshold", 0)
 
     logger.debug("proactive_type: %s", proactive_type)
     logger.debug("proactive_max_n_beams: %s", proactive_max_n_beams)
@@ -151,6 +154,9 @@ def main(config_file: str):
                 "SPECEDGE_CLIENT_IDX": client_idx,
                 "SPECEDGE_REASONING": reasoning,
                 "SPECEDGE_QUANTIZE": quantize,
+                "SPECEDGE_BREAK_BEAM": str(break_beam_len),
+                "SPECEDGE_CHAIN_MAX_BEAM": str(chain_max_beam_len),
+                "SPECEDGE_CHAIN_GROW_THRESHOLD": str(chain_grow_threshold),
             }
 
             # Forward optional env vars if set in parent process
