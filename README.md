@@ -252,10 +252,113 @@ client:
 
 This adds `25ms` delay before and after server verify, simulating 50ms round-trip network overhead. The adaptive system automatically grows a deeper proactive tree to fill the longer wait window.
 
+## Pipelined Verification
+
+Pipelined verification overlaps speculative tree construction with server verification, sending fill trees during the RTT wait instead of idling. This achieves **+3-11% throughput** and **+10-25pp server utilization** over the baseline.
+
+### Running the Pipeline
+
+The pipeline requires a **pipeline-aware server** and **pipeline-enabled client**, controlled via environment variables.
+
+**Server:**
+
+```bash
+SPECEDGE_PIPELINED_SERVER=1 SPECEDGE_SERVER_PORT=9000 \
+  python -O src/script/batch_server_pipeline.py --config config/v30_final_gsm8k.yaml
+```
+
+**Client:**
+
+```bash
+SPECEDGE_PIPELINED=1 SPECEDGE_PIPELINE_DEPTH=20 SPECEDGE_PREEMPT=1 SPECEDGE_BONUS_K=2 \
+  python src/script/client_host.py --config config/v30_final_gsm8k.yaml
+```
+
+### Running the Baseline
+
+The baseline uses the standard server with no pipeline environment variables.
+
+**Server:**
+
+```bash
+SPECEDGE_SERVER_PORT=9000 \
+  python -O src/script/batch_server_pipeline.py --config config/v30_final_gsm8k.yaml
+```
+
+**Client:**
+
+```bash
+python src/script/client_host.py --config config/v30_final_gsm8k.yaml
+```
+
+### Pipeline Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `SPECEDGE_PIPELINED` | `0` | Enable pipeline mode on the client |
+| `SPECEDGE_PIPELINED_SERVER` | `0` | Enable pipeline mode on the server (gate check, chain prebreak) |
+| `SPECEDGE_PIPELINE_DEPTH` | `20` | Max number of fill trees in flight |
+| `SPECEDGE_PREEMPT` | `1` | Preempt current tree build on server response |
+| `SPECEDGE_BONUS_K` | `2` | Top-K bonus candidates for gate matching (1=top-1 only) |
+| `SPECEDGE_SERVER_PORT` | `8000` | gRPC server port |
+
+### Pipeline Configuration (YAML)
+
+These go under the `client:` section:
+
+```yaml
+client:
+  break_beam_len: 3          # smaller beam for break recovery (0=disabled)
+  chain_max_beam_len: 9      # max beam during valid chain growth (0=disabled)
+  chain_grow_threshold: 7    # below: +2 beam, above: +1 beam per valid step
+```
+
+- **break_beam_len**: After a pipeline break, use a smaller beam for the recovery tree to minimize rebuild time. Recommended: `3`.
+- **chain_max_beam_len / chain_grow_threshold**: Dynamic beam growth during consecutive valid steps (chain beam). Starts at `break_beam_len`, grows toward `chain_max_beam_len`. Set to `0` to disable.
+
+### Sweep Scripts
+
+Batch scripts for running multiple benchmarks sequentially:
+
+```bash
+# bb5 (fixed beam=5, break_beam=3) — best single-client config
+bash script/run_v30.sh <server_jobid> <client_jobid>
+
+# chain 5789 (dynamic beam 3→5→7→8→9)
+bash script/run_v30_chain.sh <server_jobid> <client_jobid>
+```
+
+Each script iterates over GSM8K, MATH500, SpecBench, IFEval, HumanEval, MMLU-Pro, restarting the server between benchmarks. Results are saved to `result/demo/v30_final_<dataset>/` or `result/demo/v30_chain_<dataset>/`.
+
+### Timeline Visualization
+
+Generate pipeline timeline plots from experiment JSONL logs:
+
+```bash
+# Pipeline timeline (requires both client and server JSONL)
+python script/plot_abs_timeline.py result/demo/<exp>/client_0.jsonl result/demo/<exp>/server.jsonl output.png 10 0
+
+# Baseline timeline
+python script/plot_abs_timeline.py result/demo/<exp>/client_0.jsonl baseline output.png 10 0
+
+# Arguments: client.jsonl server.jsonl output.png window_seconds start_seconds
+```
+
+### Comparison Graph
+
+Generate BL12 vs pipeline comparison bar charts (throughput, e2e, server utilization, accuracy):
+
+```bash
+python script/plot_v30_comparison.py
+# Output: docs/v30_bl12_comparison.png
+```
+
 ## Experiment Results
 
 Detailed analysis documents are in [`docs/`](docs/):
 
+- [**Pipelined Verification Results**](docs/pipelined_results_v27.md) — v27-v30 pipeline results, server utilization, break beam, chain beam, KV correction
+- [**Pipelined Verification Design**](docs/pipelined_verification.md) — Architecture, speculative accept, gate mechanism, rollback design
 - [**Depth Reduction & Adaptive Proactive**](docs/depth_reduction_analysis.md) — DR throughput tradeoffs, adaptive proactive sizing across latency configs, convergence analysis
 - [**Jetson Edge Results**](docs/jetson_results.md) — Jetson Orin with FP16/GPTQ Int8, adaptive behavior on real edge hardware
 - [**Benchmark Accuracy**](docs/benchmark_accuracy.md) — Standalone and SpecEdge accuracy on MMLU-Pro, GSM8K, MATH-500, HumanEval
