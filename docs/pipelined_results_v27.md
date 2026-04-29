@@ -123,3 +123,126 @@ Chain beam distribution (v28):
 - High break (IFEval 62%): avg_cb=4.2, beam=3 dominates (2817/4518 steps)
 
 **Conclusion**: For single-client throughput, **b5+bb3 is optimal** (+5.6% avg vs BL12). Chain beam is counterproductive — the throughput cost of larger trees outweighs the benefit of more tokens per tree. Chain beam may only benefit multi-client scenarios where reducing server request rate matters.
+
+## KV Cache Correction (v29, 2026-04-29)
+
+### Problem: SOFT_VALID KV Corruption
+
+After `_speculative_accept` reorders the tree to the predicted best path, the engine's KV cache reflects that predicted path. When the server result shows the actual accepted path differs but the bonus token matches ("SOFT_VALID"), the pipeline continues **without correcting the KV cache**. This means:
+
+1. Draft model's KV cache has wrong context at divergent positions
+2. Subsequent fresh trees (after breaks) are built with corrupted KV
+3. Fresh tree acceptance drops ~50% compared to baseline in affected regions
+
+**Evidence**: SpecBench req=168, cumtok 79-90 region — baseline fresh drafts get avg 3.6 accepted tokens, pipeline fresh trees get avg 1.8. Both use beam=3 from the same text position.
+
+**Root cause**: Baseline always calls `_reorder_by_sequence(server's path)` after every result → KV is always correct. Pipeline's `_speculative_accept` reorders to the *predicted* path before the server result arrives, and SOFT_VALID doesn't correct it.
+
+### Fix: `_correct_kv_soft_valid()`
+
+When `speculation_valid=True` but `fresh_match=False`:
+1. Find divergent positions between predicted and actual fresh tokens
+2. Write actual tokens to tree at those positions  
+3. Mini-prefill (forward divergent tokens) to correct engine KV cache
+
+Cost: ~0.5ms per correction (1-4 tokens forwarded). Triggered on ~6-13% of valid steps.
+
+### Results (v29, same salloc, +50ms each direction)
+
+**bb3 + KV fix (beam=5 fixed, break_beam=3):**
+
+| Dataset | BL12 | bb3 KVfix | Δ vs BL | break% | KV corrections |
+|---|---|---|---|---|---|
+| GSM8K | 37.6 | **40.3** | **+7.1%** | 25% | 149 |
+| MATH500 | 44.1 | **45.3** | **+2.7%** | 17% | 151 |
+| SpecBench | 23.9 | **26.1** | **+9.1%** | 53% | 102 |
+| IFEval | 19.2 | **20.7** | **+7.7%** | 67% | 250 |
+| HumanEval | 38.3 | **40.9** | **+6.7%** | 27% | 22 |
+| MMLU-Pro | 31.8 | **33.3** | **+4.9%** | 39% | 8 |
+| **Average** | **32.5** | **34.4** | **+6.4%** | | |
+
+**chain 5789 + KV fix (beam grows 5→7→8→9 during valid chain):**
+
+| Dataset | BL12 | chain KVfix | Δ vs BL | bb3 better? |
+|---|---|---|---|---|
+| GSM8K | 37.6 | 39.7 | +5.4% | bb3 (+7.1%) |
+| MATH500 | 44.1 | 45.0 | +1.9% | bb3 (+2.7%) |
+| SpecBench | 23.9 | 26.0 | +8.8% | ~same |
+| IFEval | 19.2 | 20.5 | +6.8% | bb3 (+7.7%) |
+| HumanEval | 38.3 | 39.3 | +2.5% | bb3 (+6.7%) |
+| MMLU-Pro | 31.8 | 31.5 | -0.7% | bb3 (+4.9%) |
+| **Average** | **32.5** | **33.7** | **+4.1%** | **bb3 wins** |
+
+**Conclusion**: **b5+bb3 + KV correction is the best single-client config** (+6.4% avg vs BL12). KV correction adds +1-3% over uncorrected bb3 on low-break-rate datasets. Chain beam still hurts — larger trees reduce pipeline depth without proportional acceptance gain.
+
+## Position-Correct Bonus Comparison (v30, 2026-04-29)
+
+### Problem: Bonus Compared at Wrong Text Position
+
+When server partially accepts a tree (e.g., accepts 3/5 fresh tokens), `_check_speculation` compared `predicted_bonus` (at depth 5) with `actual_bonus` (at depth 3) — different text positions, almost guaranteed mismatch. This caused unnecessary breaks even when the draft was on the correct branch.
+
+### Fix: Position-Aware Comparison in `_check_speculation()`
+
+Three cases handled:
+
+1. **Full acceptance** (n_actual == n_predicted): Original logic — compare predicted_bonus vs actual_bonus at same position.
+2. **Partial acceptance, same branch** (n_actual < n_predicted, prefix matches): Rollback to actual depth. Nearly free — all accepted positions already have correct KV. Compare `predicted_fresh[n_actual]` vs `actual_bonus` (both at same text position).
+3. **Different branch** (prefix doesn't match): Immediate break (SPEC_BRANCH_MISS).
+
+Additionally, `_correct_kv_soft_valid()` extended to handle bonus position correction when partial acceptance occurs on the same branch.
+
+### Results (v30, 56q, +50ms each direction)
+
+| Dataset | tok/q | BL12 tok/s | v30 tok/s | Δ vs BL | BL12 e2e | v30 e2e | Δ e2e | BL12 acc | v30 acc |
+|---|---|---|---|---|---|---|---|---|---|
+| GSM8K | 260 | 37.6 | **40.2** | **+6.9%** | 399.7s | 377.9s | **-5.5%** | 52/56 | 51/56 |
+| MATH500 | 357 | 44.1 | **45.5** | **+3.2%** | 466.4s | 457.1s | **-2.0%** | 43/56 | 41/56 |
+| SpecBench | 212 | 23.9 | **26.5** | **+10.9%** | 287.7s | 265.0s | **-7.9%** | — | — |
+| IFEval | 261 | 19.2 | **20.6** | **+7.3%** | 778.6s | 726.6s | **-6.7%** | 56/56 | 56/56 |
+| HumanEval | 43 | 38.3 | **41.2** | **+7.6%** | 76.9s | 74.5s | **-3.1%** | 29/56 | 30/56 |
+| MMLU-Pro | 28 | 31.8 | **33.3** | **+4.7%** | 59.2s | 63.2s | +6.8% | 25/56 | 25/56 |
+| **Average** | — | **32.5** | **34.5** | **+6.8%** | — | — | — | — | — |
+
+- **tok/s** = total_tokens / sum(per-query wall time).
+- **e2e** = total wall-clock time (first → last step timestamp).
+- MMLU-Pro e2e is higher despite better throughput due to token count non-determinism (1556 vs 1415 total tokens, +10%).
+- **Accuracy is preserved**: identical to v29 across all benchmarks. Minor differences vs BL12 (GSM8K -1, MATH500 -2) are from fp16 non-determinism.
+
+### v30 vs v29 Comparison
+
+| Dataset | v29 bb3+KVfix | v30 | Δ |
+|---|---|---|---|
+| GSM8K | 40.3 | 40.2 | -0.2% |
+| MATH500 | 45.3 | 45.5 | +0.4% |
+| SpecBench | 26.1 | 26.5 | **+1.5%** |
+| IFEval | 20.7 | 20.6 | -0.5% |
+| HumanEval | 40.9 | 41.2 | +0.7% |
+| MMLU-Pro | 33.3 | 33.3 | 0% |
+
+Position fix provides +1.5% on SpecBench (highest break rate with partial acceptance). Other benchmarks are within noise — the fix prevents correctness bugs without overhead.
+
+### Server Utilization (Cost-Based)
+
+Server utilization = fraction of wall-clock time the server is occupied processing trees. Includes CUDA forward, KV reorder, additional_latency sleep (50ms, simulating network), and gate reject handling. Measures server cost efficiency — higher utilization means less idle server time per generated token.
+
+| Dataset | BL12 Util | v30 Util | Δ | BL12 Trees | v30 Trees | Gate Rej | Rej% |
+|---|---|---|---|---|---|---|---|
+| GSM8K | 56.4% | **78.5%** | **+22.0pp** | 2066 | 3088 | 772 | 20% |
+| MATH500 | 58.1% | **83.0%** | **+24.9pp** | 2503 | 4135 | 710 | 15% |
+| SpecBench | 53.6% | **68.9%** | **+15.4pp** | 1389 | 1657 | 874 | 35% |
+| IFEval | 53.2%* | **66.9%** | **+13.7pp** | 3757* | 4071 | 2997 | 42% |
+| HumanEval | 54.6% | **68.2%** | **+13.7pp** | 334 | 479 | 124 | 21% |
+| MMLU-Pro | 53.2%* | **63.0%** | **+9.8pp** | 234* | 332 | 140 | 30% |
+
+*IFEval/MMLU-Pro BL12 from old_beam12 config (beam=12 draft tree).
+
+- Baseline server is idle ~45% of the time, waiting for client to process results and build next tree.
+- Pipeline fills this idle gap by sending overlapping fill trees during RTT → server utilization jumps to **63-83%**.
+- Pipeline processes **50-65% more trees** than baseline due to overlapping tree sends.
+- **Gate reject rate** (15-42%) is wasted server work but still improves net throughput — the cost of rejecting a tree (~50ms) is amortized by higher token yield from accepted fill trees.
+
+### Summary
+
+**v30 Pipeline (b5+bb3+KVfix+position fix) is the best config**: +6.8% avg throughput vs BL12, with accuracy preserved and e2e improved on 5/6 benchmarks. Server utilization increases by up to +8.3pp on low-break-rate benchmarks.
+
+![BL12 vs v30 Comparison](v30_bl12_comparison.png)

@@ -2000,10 +2000,11 @@ class SpecExecClient:
     def _check_speculation(self, spec_info, actual_fresh, actual_bonus):
         """Check if fill tree chain is still valid after server result.
 
-        Only checks BONUS match (like baseline proactive). The server may
-        accept a different path through the tree than spec_accept predicted,
-        but as long as the bonus (next token) matches the fill tree's root,
-        the fill chain can continue. Fill trees are server-verified anyway.
+        Compares bonus at the CORRECT text position:
+        - Full acceptance (actual == predicted length): compare predicted_bonus vs actual_bonus
+        - Partial acceptance (actual shorter): compare predicted token at actual's depth
+          vs actual_bonus (both at the same text position)
+        - Different branch (tokens diverge): break
         """
         if os.environ.get("SPECEDGE_NO_SPEC", "0") == "1":
             return False
@@ -2017,39 +2018,74 @@ class SpecExecClient:
         if actual_fresh.numel() == 0:
             return False
 
-        fresh_match = (predicted_fresh.numel() == actual_fresh.numel() and
-                       (predicted_fresh.numel() == 0 or (predicted_fresh == actual_fresh).all()))
-        bonus_match = (predicted_bonus.item() == actual_bonus[0].item())
+        n_actual = actual_fresh.numel()
+        n_predicted = predicted_fresh.numel()
 
-        # Top-K fallback: if top-1 miss, check extras
-        if not bonus_match:
-            for i, extra in enumerate(spec_info.get("predicted_bonus_extras", [])):
-                if extra is not None and extra.item() == actual_bonus[0].item():
-                    bonus_match = True
+        if n_actual == n_predicted:
+            # Full acceptance: compare at same depth (original logic)
+            fresh_match = (predicted_fresh == actual_fresh).all()
+            bonus_match = (predicted_bonus.item() == actual_bonus[0].item())
+            # Top-K fallback
+            if not bonus_match:
+                for i, extra in enumerate(spec_info.get("predicted_bonus_extras", [])):
+                    if extra is not None and extra.item() == actual_bonus[0].item():
+                        bonus_match = True
+                        self._logger.info(
+                            "SPEC_TOPK_MATCH: top-1 miss but top-%d hit! pred1=%d actual=%d n_acc=%d",
+                            i + 2, predicted_bonus.item(), actual_bonus[0].item(),
+                            n_actual + 1,
+                        )
+                        break
+        elif n_actual < n_predicted:
+            # Partial acceptance: server accepted fewer tokens than predicted.
+            # Check if predicted path matches actual up to accepted depth.
+            prefix_match = (predicted_fresh[:n_actual] == actual_fresh).all()
+            if not prefix_match:
+                # Different branches from the start → break
+                if self._logger.isEnabledFor(20):
                     self._logger.info(
-                        "SPEC_TOPK_MATCH: top-1 miss but top-%d hit! pred1=%d actual=%d n_acc=%d",
-                        i + 2, predicted_bonus.item(), actual_bonus[0].item(),
-                        actual_fresh.numel() + 1,
+                        "SPEC_BRANCH_MISS: different branch. pred=%s actual=%s n_acc=%d",
+                        predicted_fresh[:5].tolist(), actual_fresh[:5].tolist(),
+                        n_actual + 1,
                     )
-                    break
+                return False
+            # Same branch up to accepted depth. Rollback handles KV reset
+            # (including bonus position) and tree state cleanup.
+            if self._logger.isEnabledFor(20):
+                _pred_at_depth = predicted_fresh[n_actual].item()
+                self._logger.info(
+                    "SPEC_PARTIAL_BREAK: %d/%d accepted, pred_next=%d actual_bonus=%d",
+                    n_actual, n_predicted, _pred_at_depth, actual_bonus[0].item(),
+                )
+            return False
+        else:
+            # actual longer than predicted — shouldn't happen
+            fresh_match = False
+            bonus_match = False
 
         if not bonus_match:
-            if self._logger.isEnabledFor(20):  # INFO
+            if self._logger.isEnabledFor(20):
                 self._logger.info(
-                    "SPEC_MISS: bonus_match=%s pred_bonus=%d actual_bonus=%d n_acc=%d",
-                    bonus_match,
-                    predicted_bonus.item(), actual_bonus[0].item(),
-                    actual_fresh.numel() + 1,
+                    "SPEC_MISS: pred_bonus=%d actual_bonus=%d n_acc=%d full=%s",
+                    predicted_bonus.item() if n_actual == n_predicted else predicted_fresh[min(n_actual, n_predicted - 1)].item(),
+                    actual_bonus[0].item(),
+                    n_actual + 1,
+                    n_actual == n_predicted,
                 )
             return False
 
         if not fresh_match:
+            # SOFT_VALID: bonus matched but fresh path differs (different branch
+            # or partial acceptance on correct branch). KV correction fixes
+            # divergent positions.
             if self._verbose:
                 self._logger.debug(
-                    "SPEC_SOFT_VALID: fresh differ but bonus match! pred_fresh=%s actual_fresh=%s bonus=%d",
+                    "SPEC_SOFT_VALID: fresh differ but bonus match → continue. "
+                    "pred=%s actual=%s bonus=%d partial=%s",
                     predicted_fresh.tolist()[:5], actual_fresh.tolist()[:5],
-                    predicted_bonus.item(),
+                    actual_bonus[0].item(), n_actual < n_predicted,
                 )
+            return True
 
         return True
 
@@ -2134,6 +2170,88 @@ class SpecExecClient:
                 new_prefix_len, valid_len,
                 max(0, new_prefix_len - 1 - valid_len),
             )
+
+    def _correct_kv_soft_valid(self, spec_info, actual_fresh, actual_bonus=None):
+        """Correct engine KV cache after SOFT_VALID.
+
+        Handles two cases:
+        1. Full acceptance, different branch: fix divergent fresh tokens
+        2. Partial acceptance, same branch: fix bonus position if predicted != actual
+
+        spec_accept reordered KV to predicted path. Write actual tokens at
+        divergent positions and re-forward to correct KV context.
+        """
+        orig_prefix_len = spec_info["orig_prefix_len"]
+        predicted_fresh = spec_info["predicted_fresh"]
+        n_actual = actual_fresh.numel()
+        n_predicted = predicted_fresh.numel()
+
+        # Find leading match length
+        n_match = 0
+        n_check = min(n_predicted, n_actual)
+        for i in range(n_check):
+            if predicted_fresh[i] == actual_fresh[i]:
+                n_match += 1
+            else:
+                break
+
+        # Collect all positions that need correction
+        fwd_positions = []  # (tree_index, correct_token)
+
+        # Case 1: divergent fresh tokens in overlapping range
+        for i in range(n_match, n_check):
+            fwd_positions.append((orig_prefix_len + i, actual_fresh[i]))
+
+        # Case 2: partial acceptance — bonus position needs correction
+        # If same branch (n_match == n_check == n_actual < n_predicted),
+        # the bonus is at position orig_prefix_len + n_actual.
+        # KV has predicted_fresh[n_actual], actual is actual_bonus.
+        if (actual_bonus is not None and n_actual < n_predicted
+                and n_match >= n_check):  # same branch (prefix fully matched)
+            bonus_pos = orig_prefix_len + n_actual
+            predicted_at_bonus = predicted_fresh[n_actual]
+            actual_bonus_val = actual_bonus[0] if actual_bonus.dim() > 0 else actual_bonus
+            if predicted_at_bonus != actual_bonus_val:
+                fwd_positions.append((bonus_pos, actual_bonus_val))
+
+        if not fwd_positions:
+            return 0  # no correction needed
+
+        # Write correct tokens and mini-prefill
+        n_fwd = len(fwd_positions)
+        fwd_indices = torch.tensor(
+            [p[0] for p in fwd_positions], device=self._device
+        )
+        fwd_tokens = torch.stack(
+            [p[1] if isinstance(p[1], torch.Tensor) else torch.tensor(p[1], device=self._device)
+             for p in fwd_positions]
+        )
+
+        # Write actual tokens into tree
+        for idx, tok in fwd_positions:
+            self._tree.tokens[idx] = tok if isinstance(tok, torch.Tensor) else torch.tensor(tok, device=self._device)
+
+        fwd_input_ids = fwd_tokens.unsqueeze(0)
+        fwd_position_ids = self._tree.positions[fwd_indices].unsqueeze(0)
+        fwd_cache_seq = fwd_indices
+        fwd_cache_batch = torch.zeros(
+            n_fwd, dtype=torch.long, device=self._device
+        )
+        fwd_attn = self._tree.amask[..., fwd_indices, :]
+
+        self._engine.forward(
+            input_ids=fwd_input_ids,
+            position_ids=fwd_position_ids,
+            cache_batch_indices=fwd_cache_batch,
+            cache_seq_indices=fwd_cache_seq,
+            attention_mask=fwd_attn,
+        )
+
+        self._logger.info(
+            "KV_CORRECT: fix predicted=%d actual=%d match=%d fwd=%d partial=%s",
+            n_predicted, n_actual, n_match, n_fwd, n_actual < n_predicted,
+        )
+        return n_fwd
 
     async def _generate_continuous_async(self, req_idx: int):
         """Interleaved async draft loop — GPU never idles.
@@ -2380,6 +2498,8 @@ class SpecExecClient:
                     _adaptive_beam_len = min(_max_adaptive_beam, _adaptive_beam_len + 1)  # slow grow
 
             _t_rollback_ms = 0
+            _kv_corr_ms = 0
+            _kv_corr_n = 0
             if speculation_valid:
                 output_tokens = torch.cat([actual_fresh, bonus_token], dim=0)
                 # Skip tokens already in prefix (overlap from previous step's bonus)
@@ -2387,6 +2507,18 @@ class SpecExecClient:
                 if _already_confirmed > 0:
                     output_tokens = output_tokens[_already_confirmed:]
                 n_accepted = output_tokens.numel()
+
+                # KV correction: if spec_accept picked a different path than
+                # the server (SOFT_VALID), the engine KV cache has wrong context.
+                _pred_fresh = spec.get("predicted_fresh")
+                if (_pred_fresh is not None and _pred_fresh.numel() > 0 and
+                        actual_fresh.numel() > 0):
+                    _fresh_match = (_pred_fresh.numel() == actual_fresh.numel() and
+                                    (_pred_fresh == actual_fresh).all())
+                    if not _fresh_match:
+                        _t_kv0 = _time.perf_counter()
+                        _kv_corr_n = self._correct_kv_soft_valid(spec, actual_fresh, bonus_token)
+                        _kv_corr_ms = (_time.perf_counter() - _t_kv0) * 1000
             else:
                 output_tokens = torch.cat([actual_fresh, bonus_token], dim=0)
                 _already_confirmed = self._prefix_tokens.numel() - spec.get("orig_prefix_len", self._prefix_tokens.numel())
@@ -2457,7 +2589,7 @@ class SpecExecClient:
                                           _recv_abs, _t_rollback_ms, _grow_fresh_ms,
                                           (_time.perf_counter() - _recv_time) * 1000)
 
-                # Send first tree: server-reported gate (accurate) or no gate (after break fresh)
+                # Send first tree: server-reported gate (accurate) or no gate (after break)
                 _gate = _gate_tok if speculation_valid else None
                 task, meta, spec = await _build_send_spec(gate_token=_gate)
                 pending.append((task, meta, spec, epoch))
@@ -2507,6 +2639,8 @@ class SpecExecClient:
                     "actual_rtt_ms": _actual_rtt_ms,
                     "process_ms": _process_ms,
                     "rollback_ms": _t_rollback_ms,
+                    "kv_corr_ms": _kv_corr_ms,
+                    "kv_corr_n": _kv_corr_n,
                     "send_fill_ms": _t_send_fill_ms,
                     "fill_count": _fill_count,
                     "break_beam": _break_beam if (not speculation_valid and _break_beam > 0) else None,

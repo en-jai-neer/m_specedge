@@ -274,6 +274,29 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
         fill_count = t.get('fill_count', 0)
         fills_wasted = (i_s in _fills_wasted)
 
+        # === Gate skip recovery blocks (before this step's recv) ===
+        # Gate skips trigger a full pipeline rebuild (grow + build_send × depth)
+        # which isn't logged as a step. Draw these as Edge activity.
+        gate_skips = t.get('gate_skips', [])
+        for gi, gs_pair in enumerate(gate_skips):
+            gs_recv = gs_pair[0] + off  # when gate skip result arrived
+            # Estimate rebuild duration: grow(~37ms) + build_send(~80ms) × depth
+            # End of rebuild = next gate_skip recv or this step's recv
+            if gi + 1 < len(gate_skips):
+                gs_end = gate_skips[gi + 1][0] + off
+            else:
+                gs_end = recv  # rebuild runs until step's result arrives
+            if in_w(gs_recv) and gs_end > gs_recv + 1:
+                # Gate skip rebuild block (gold/amber)
+                ax.barh(y_edge, ms(gs_end - gs_recv), left=ms(gs_recv), height=bh,
+                        color='#FFA726', edgecolor='#EF6C00', linewidth=0.8, alpha=0.7)
+                # Small "GS" label
+                mid = ms((gs_recv + gs_end) / 2)
+                if ms(gs_end - gs_recv) > 0.03:
+                    ax.text(mid, y_edge + bh / 2, 'GS',
+                            ha='center', va='center', fontsize=5,
+                            color='#4E342E', fontweight='bold', zorder=6)
+
         # Process (purple)
         if proc_s > 0.001:
             ax.barh(y_edge, proc_s, left=recv_s, height=bh,
@@ -438,6 +461,7 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
         mpatches.Patch(color='#4CAF50', label='Tree build (edge)'),
         mpatches.Patch(color='#81C784', label='Grow/Fill (edge)'),
         mpatches.Patch(color='#AB47BC', label='Process/Rollback'),
+        mpatches.Patch(color='#FFA726', label='Gate skip recovery'),
         mpatches.Patch(color='#2196F3', label='Verify (used)'),
         mpatches.Patch(color='#EF5350', label='Verify (wasted)'),
         mpatches.Patch(color='#64B5F6', label='Prefill (server)'),
