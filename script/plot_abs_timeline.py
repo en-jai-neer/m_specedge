@@ -386,7 +386,7 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
             best_diff = 999
             for cs in cli_tree_sends:
                 d = srv_start - cs
-                if 10 < d < 200 and d < best_diff:
+                if 10 < d < 500 and d < best_diff:
                     best_diff = d
                     best_cli = cs
             if best_cli is not None and (in_w(best_cli) or in_w(srv_start)):
@@ -423,7 +423,7 @@ def plot_pipeline(cli_path, srv_path, out_path, window_s=5.0, start_s=0.0):
             best_diff = 999
             for cs in cli_tree_sends:
                 d = te_edge - cs
-                if 10 < d < 200 and d < best_diff:
+                if 10 < d < 500 and d < best_diff:
                     best_diff = d
                     best_cli = cs
             if best_cli is not None and (in_w(best_cli) or in_w(te_edge)):

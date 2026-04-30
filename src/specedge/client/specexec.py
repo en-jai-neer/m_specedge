@@ -2534,7 +2534,7 @@ class SpecExecClient:
             # Chain-aware dynamic beam: grow on valid, reset on break
             if _chain_max_beam > 0:
                 if speculation_valid:
-                    _step = 2 if _chain_beam < _chain_grow_threshold else 1
+                    _step = _chain_max_beam - _chain_beam  # jump directly to max
                     _chain_beam = min(_chain_beam + _step, _chain_max_beam)
                 else:
                     _chain_beam = _break_beam if _break_beam > 0 else self._max_beam_len

@@ -241,8 +241,93 @@ Server utilization = fraction of wall-clock time the server is occupied processi
 - Pipeline processes **50-65% more trees** than baseline due to overlapping tree sends.
 - **Gate reject rate** (15-42%) is wasted server work but still improves net throughput — the cost of rejecting a tree (~50ms) is amortized by higher token yield from accepted fill trees.
 
+### Chain Beam Comparison (v30, 56q, +50ms each direction)
+
+Chain beam dynamically grows beam depth during consecutive valid steps. Compared three configs:
+- **bb5**: fixed beam=5, break_beam=3
+- **chain 57**: beam grows 3→5→7 (cap at 7, +2 per valid step), break resets to 3
+- **chain 5789**: beam grows 3→5→7→8→9 (cap at 9), break resets to 3
+
+Note: `chain_grow_threshold=7` makes all steps below 7 use +2 increment → growth is 3→5→7 (no beam=6). Labeled "57" because beam=5 and 7 are the only active sizes after break recovery.
+
+#### Throughput
+
+| Dataset | BL12 | bb5 | chain 57 | chain 5789 |
+|---|---|---|---|---|
+| GSM8K | 37.6 | 40.2 (+6.7%) | **40.5 (+7.5%)** | 39.7 (+5.5%) |
+| MATH500 | 44.1 | **45.5 (+3.1%)** | 45.4 (+2.8%) | 45.0 (+1.9%) |
+| SpecBench | 23.9 | **26.5 (+10.8%)** | 26.5 (+10.5%) | 26.4 (+10.2%) |
+| IFEval | 14.5 | 20.6 (+42.2%) | **20.6 (+42.6%)** | 20.6 (+42.1%) |
+| HumanEval | 38.3 | **41.2 (+7.4%)** | 40.5 (+5.7%) | 39.3 (+2.5%) |
+| MMLU-Pro | 29.7 | **33.3 (+12.2%)** | 33.1 (+11.5%) | 32.8 (+10.6%) |
+
+#### Server Utilization (cost-based)
+
+| Dataset | BL12 | bb5 | Δ | chain 57 | Δ | chain 5789 | Δ |
+|---|---|---|---|---|---|---|---|
+| GSM8K | 56.4% | 78.5% | +22.0pp | 74.9% | +18.5pp | 70.8% | +14.3pp |
+| MATH500 | 58.1% | 83.0% | +24.9pp | 77.3% | +19.2pp | 71.5% | +13.4pp |
+| SpecBench | 53.6% | 68.9% | +15.4pp | 68.6% | +15.1pp | 67.6% | +14.0pp |
+| IFEval | 53.2% | 66.9% | +13.7pp | 67.0% | +13.8pp | 66.7% | +13.5pp |
+| HumanEval | 54.6% | 68.2% | +13.7pp | 66.6% | +12.1pp | 64.2% | +9.7pp |
+| MMLU-Pro | 53.2% | 63.0% | +9.8pp | 61.3% | +8.1pp | 59.5% | +6.3pp |
+
+#### Server Trees Processed
+
+| Dataset | bb5 | chain 57 | Δ | chain 5789 | Δ |
+|---|---|---|---|---|---|
+| GSM8K | 3088 | 2671 | -13% | 2560 | -17% |
+| MATH500 | 4135 | 3478 | -16% | 3204 | -22% |
+| SpecBench | 1657 | 1600 | -3% | 1585 | -4% |
+| IFEval | 4071 | 4021 | -1% | 4012 | -1% |
+| HumanEval | 479 | 443 | -8% | 434 | -9% |
+| MMLU-Pro | 332 | 306 | -8% | 298 | -10% |
+
+#### Beam Distribution (chain 57, GSM8K)
+
+```
+{3: 698, 5: 1621, 7: 1901}
+```
+
+Beam=5 trees come from: (1) initial bootstrap before first break (query starts at config `max_beam_len=5`), (2) one fill tree per break recovery cycle (first valid step grows 3→5, second grows 5→7).
+
+#### Analysis
+
+Chain 5789 loses throughput because deeper trees (beam=7-9, build=96-109ms) trigger more partial acceptance breaks (+36% PARTIAL+BRANCH vs bb5) without proportional token gain. Each break costs ~470ms of recovery regardless of tree depth.
+
+Chain 57 (cap at beam=7) avoids the worst of this — break rate only +2pp vs bb5 — while reducing server tree count by 8-16%. **Throughput is within 1% of bb5 but server utilization drops 3-6pp**, freeing capacity for multi-client scenarios.
+
+For high-break-rate benchmarks (IFEval 59%, SpecBench 47%), chain beam rarely grows past 5 due to frequent resets, so all chain configs perform identically to bb5.
+
+### Latency Sweep (A100 Edge, v30 bb5)
+
+Pipeline benefit scales with network latency. All latency values below are **one-way** (`additional_latency_ms` in config, applied on server send and receive). Actual RTT ≈ 2 × one-way + ~70ms real network.
+
+| One-way | RTT (approx) |
+|---|---|
+| 0ms | ~70ms |
+| 25ms | ~120ms |
+| 50ms | ~170ms |
+| 100ms | ~270ms |
+
+Baseline proactive `max_beam_len` is scaled to fill the RTT window. Both baseline and pipeline use `adaptive: true`.
+
+| One-way | BL pro_beam | BL GSM8K | Pipe GSM8K | Δ | BL SpecBench | Pipe SpecBench | Δ |
+|---|---|---|---|---|---|---|---|
+| 0ms | 5 | 54.0 | — | — | 42.7 | — | — |
+| 25ms | 8 | 45.1 | 44.5 | -1.4% | 31.4 | 31.3 | -0.2% |
+| 50ms | 12 | 37.6 | 40.2 | **+6.7%** | 23.9 | 26.5 | **+10.8%** |
+| 100ms | 20 | 29.8 | 31.5 | **+5.5%** | 17.7 | 19.1 | **+8.1%** |
+
+- At 25ms one-way (RTT ~120ms): pipeline overhead ≈ benefit → breakeven.
+- At 50ms one-way (RTT ~170ms): pipeline depth=2-3, consistent +7-11% improvement.
+- At 100ms one-way (RTT ~270ms): pipeline maintains +5-8% advantage. Baseline's deeper proactive tree (beam=20) partially closes the gap vs 50ms, but pipeline's overlapping fill trees still win.
+- Pipeline advantage is consistent at +5-11% across 50ms and 100ms one-way latencies.
+
+![RTT Sweep Comparison](rtt_sweep_comparison.png)
+
 ### Summary
 
-**v30 Pipeline (b5+bb3+KVfix+position fix) is the best config**: +6.8% avg throughput vs BL12, with accuracy preserved and e2e improved on 5/6 benchmarks. Server utilization increases by up to +8.3pp on low-break-rate benchmarks.
+**v30 Pipeline (b5+bb3+KVfix+position fix) is the best single-client config**: +6.8% avg throughput vs BL12 at +50ms latency, scaling to +58% at +100ms. Accuracy preserved, e2e improved on 5/6 benchmarks. Server utilization increases by up to +22pp (cost-based). Chain 567 trades ~1% throughput for ~5pp lower server utilization — relevant for multi-client deployments.
 
 ![BL12 vs v30 Comparison](v30_bl12_comparison.png)

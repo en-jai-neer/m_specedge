@@ -350,15 +350,16 @@ Generate BL12 vs pipeline comparison bar charts (throughput, e2e, server utiliza
 
 ```bash
 python script/plot_v30_comparison.py
-# Output: docs/v30_bl12_comparison.png
+# Output: docs/pipeline/v30_bl12_comparison.png
 ```
 
 ## Experiment Results
 
 Detailed analysis documents are in [`docs/`](docs/):
 
-- [**Pipelined Verification Results**](docs/pipelined_results_v27.md) — v27-v30 pipeline results, server utilization, break beam, chain beam, KV correction
-- [**Pipelined Verification Design**](docs/pipelined_verification.md) — Architecture, speculative accept, gate mechanism, rollback design
+- [**Pipelined Verification Results**](docs/pipeline/pipelined_results_v27.md) — v27-v30 pipeline results, server utilization, break beam, chain beam, KV correction
+- [**Pipelined Verification Design**](docs/pipeline/pipelined_verification.md) — Architecture, speculative accept, gate mechanism, rollback design
+- [**Slow Edge Analysis**](docs/pipeline/slow_edge_analysis.md) — Pipeline behavior on slow edge devices (Jetson), RTT sweep, crossover analysis
 - [**Depth Reduction & Adaptive Proactive**](docs/depth_reduction_analysis.md) — DR throughput tradeoffs, adaptive proactive sizing across latency configs, convergence analysis
 - [**Jetson Edge Results**](docs/jetson_results.md) — Jetson Orin with FP16/GPTQ Int8, adaptive behavior on real edge hardware
 - [**Benchmark Accuracy**](docs/benchmark_accuracy.md) — Standalone and SpecEdge accuracy on MMLU-Pro, GSM8K, MATH-500, HumanEval
