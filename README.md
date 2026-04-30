@@ -344,6 +344,24 @@ python script/plot_abs_timeline.py result/demo/<exp>/client_0.jsonl baseline out
 # Arguments: client.jsonl server.jsonl output.png window_seconds start_seconds
 ```
 
+### Metrics
+
+Analyze experiment results (throughput, server utilization, break rate, accuracy):
+
+```bash
+# Single experiment
+python src/metric/pipeline.py -d result/demo/v30_final_gsm8k
+
+# Compare multiple experiments
+python src/metric/pipeline.py -d result/demo/v30_final_* result/demo/v26_bl12_*
+
+# Sort by throughput
+python src/metric/pipeline.py -d result/demo/v30_final_* --sort tps
+
+# Specify server latency for utilization calculation (default: 50ms)
+python src/metric/pipeline.py -d result/demo/rtt_bl_100ms_* --latency 100
+```
+
 ### Comparison Graph
 
 Generate BL12 vs pipeline comparison bar charts (throughput, e2e, server utilization, accuracy):
