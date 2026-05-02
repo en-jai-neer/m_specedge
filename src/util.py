@@ -630,6 +630,11 @@ def _format_prompt(prompt: str, tokenizer=None, reasoning=False):
     return prompt
 
 
+def format_prompt(prompt: str, tokenizer, thinking: bool) -> str:
+    """Public chat-template wrapper used by the CARROT router path."""
+    return _format_prompt(prompt, tokenizer=tokenizer, reasoning=thinking)
+
+
 def invert_mask(mask: torch.Tensor):
     if mask.min() == 0:
         min_dtype = torch.finfo(mask.dtype).min

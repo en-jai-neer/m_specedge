@@ -99,6 +99,13 @@ def main(config_file: str):
 
     additional_latency = config["client"].get("additional_latency_ms", 0)
 
+    # CARROT router (additive — disabled by default)
+    router_cfg = config["client"].get("router", {}) or {}
+    router_enabled = bool(router_cfg.get("enabled", False))
+    router_meta = router_cfg.get("meta", "") or ""
+    router_lambda = router_cfg.get("lambda", None)
+    router_device = router_cfg.get("device", "") or ""
+
     # node configuration
     nodes = config["node"]
     logger.debug("nodes: %s", nodes)
@@ -157,6 +164,10 @@ def main(config_file: str):
                 "SPECEDGE_BREAK_BEAM": str(break_beam_len),
                 "SPECEDGE_CHAIN_MAX_BEAM": str(chain_max_beam_len),
                 "SPECEDGE_CHAIN_GROW_THRESHOLD": str(chain_grow_threshold),
+                "SPECEDGE_ROUTER_ENABLED": str(router_enabled),
+                "SPECEDGE_ROUTER_META": router_meta,
+                "SPECEDGE_ROUTER_LAMBDA": "" if router_lambda is None else str(router_lambda),
+                "SPECEDGE_ROUTER_DEVICE": router_device,
             }
 
             # Forward optional env vars if set in parent process

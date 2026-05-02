@@ -146,6 +146,15 @@ class SpecExecClient:
         self._pre_edge_prefix_len = 0
         self._pre_edge_prefix_tokens_len = 0
 
+        # CARROT router state (used only when SPECEDGE_ROUTER_ENABLED=True;
+        # always initialized so attributes exist on the instance).
+        self._prefill_done = False
+        self._prefill_logits = None
+        self._prefill_elapsed = 0.0
+        self._router_elapsed = None
+        self._router_score = None
+        self._n_edge_only_tokens = 0
+
     def _verify_configs(self):
         if self._proactive_type not in ["included", "excluded", "disabled"]:
             raise ValueError(f"Invalid proactive_type: {self._proactive_type}")
@@ -2795,3 +2804,308 @@ class SpecExecClient:
             self._last_predicted_bonus = None
             self._spec_confidence = -10.0
             self._spec_margin = 0.0
+
+    # ------------------------------------------------------------------
+    # CARROT router additions (only invoked when router is enabled).
+    # These methods do not run on the existing generate() path.
+    # ------------------------------------------------------------------
+
+    @torch.inference_mode()
+    def do_prefill(self):
+        """Prefill the draft model with the current prefix and capture
+        next-token logits. Idempotent. Used to overlap with router."""
+        if self._prefill_done:
+            return
+
+        self._logger.debug("Performing draft model prefill (router path)")
+        end = self._tree.end
+        elapsed_ms = 0.0
+
+        if end > 1:
+            prefill_indices = torch.arange(end - 1, device=self._device)
+            prefill_input_ids = self._tree.tokens[prefill_indices].unsqueeze(0)
+            prefill_position_ids = self._tree.positions[prefill_indices].unsqueeze(0)
+            prefill_attention_mask = self._tree.amask[..., prefill_indices, :]
+            with util.Timing(device=self._device, mode="sync") as prefill_t:
+                self._engine.prefill(
+                    input_ids=prefill_input_ids,
+                    position_ids=prefill_position_ids,
+                    batch_idx=0,
+                    cache_seq_indices=prefill_indices,
+                    attention_mask=prefill_attention_mask,
+                )
+            elapsed_ms += prefill_t.elapsed
+
+        last_idx = torch.tensor([end - 1], device=self._device)
+        input_ids = self._tree.tokens[last_idx].unsqueeze(0)
+        position_ids = self._tree.positions[last_idx].unsqueeze(0)
+        cache_batch_idx = torch.zeros(1, dtype=torch.long, device=self._device)
+        attn_mask = self._tree.amask[..., last_idx, :]
+        with util.Timing(device=self._device, mode="sync") as fwd_t:
+            logits = self._engine.forward(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                cache_batch_indices=cache_batch_idx,
+                cache_seq_indices=last_idx,
+                attention_mask=attn_mask,
+            )
+        elapsed_ms += fwd_t.elapsed
+
+        self._prefill_logits = logits
+        self._prefill_elapsed = elapsed_ms
+        self._prefill_done = True
+        self._logger.debug(
+            "Draft prefill complete (%.1f ms)", self._prefill_elapsed
+        )
+
+    def set_router_result(self, elapsed_ms: float, score=None):
+        """Record router latency + (optional) score for logging."""
+        self._router_elapsed = elapsed_ms
+        self._router_score = score
+
+    @torch.inference_mode()
+    def extend_prefix(self, suffix_token_ids: torch.Tensor, suffix_text: str):
+        """Append tokens to the already-prefilled prompt and incrementally
+        prefill them. Used by the CARROT router to switch from the bare
+        (thinking-ready) chat template to the no-think template: prefill
+        the bare form concurrently with routing, then append
+        ``<think>\\n\\n</think>\\n\\n`` here if the router picks a
+        non-thinking decision."""
+        if not self._prefill_done:
+            raise RuntimeError("extend_prefix requires do_prefill() to have run")
+
+        suffix = suffix_token_ids.to(self._device).view(1, -1)
+        n_new = int(suffix.shape[1])
+        if n_new == 0:
+            return
+
+        tree = self._tree
+        old_end = tree.end
+        new_end = old_end + n_new
+        if new_end > tree._max_len:
+            raise ValueError(
+                f"suffix overflow tree (end={new_end} > max={tree._max_len})"
+            )
+
+        # Re-classify the previous last token (was CANDIDATE) as PROMPT;
+        # the suffix's last token becomes the new CANDIDATE.
+        tree.status[old_end - 1] = tree.PROMPT
+        tree.tokens[old_end:new_end] = suffix.view(-1)
+        tree.positions[old_end:new_end] = torch.arange(
+            old_end, new_end, device=self._device
+        )
+        tree.parents[old_end:new_end] = torch.arange(
+            old_end - 1, new_end - 1, device=self._device
+        )
+        tree.status[old_end : new_end - 1] = tree.PROMPT
+        tree.status[new_end - 1] = tree.CANDIDATE
+
+        # Causal mask for new rows over [0..new_end):
+        # row i (token at pos old_end+i) attends to columns [0..old_end+i].
+        ones = torch.ones((n_new, new_end), dtype=self._dtype, device=self._device)
+        tree.amask[..., old_end:new_end, :new_end] = torch.tril(
+            ones, diagonal=old_end
+        )
+
+        tree.end = new_end
+        tree.prefix_len = new_end
+
+        elapsed_ms = 0.0
+
+        if n_new > 1:
+            pre_idx = torch.arange(old_end, new_end - 1, device=self._device)
+            pre_ids = tree.tokens[pre_idx].unsqueeze(0)
+            pre_pos = tree.positions[pre_idx].unsqueeze(0)
+            pre_mask = tree.amask[..., pre_idx, :]
+            with util.Timing(device=self._device, mode="sync") as prefill_t:
+                self._engine.prefill(
+                    input_ids=pre_ids,
+                    position_ids=pre_pos,
+                    batch_idx=0,
+                    cache_seq_indices=pre_idx,
+                    attention_mask=pre_mask,
+                )
+            elapsed_ms += prefill_t.elapsed
+
+        last_idx = torch.tensor([new_end - 1], device=self._device)
+        input_ids = tree.tokens[last_idx].unsqueeze(0)
+        position_ids = tree.positions[last_idx].unsqueeze(0)
+        cache_batch_idx = torch.zeros(1, dtype=torch.long, device=self._device)
+        attn_mask = tree.amask[..., last_idx, :]
+        with util.Timing(device=self._device, mode="sync") as fwd_t:
+            logits = self._engine.forward(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                cache_batch_indices=cache_batch_idx,
+                cache_seq_indices=last_idx,
+                attention_mask=attn_mask,
+            )
+        elapsed_ms += fwd_t.elapsed
+
+        self._prefill_logits = logits
+        self._prefill_elapsed += elapsed_ms
+
+        # Keep prompt/prefix bookkeeping aligned with the extended state so
+        # the target server and logging see the full no-think prompt.
+        self._prefix_tokens = torch.cat([self._prefix_tokens, suffix], dim=-1)
+        self._num_original_tokens = self._prefix_tokens.numel()
+        self._prompt = (self._prompt or "") + suffix_text
+        tree._prefix_tokens = self._prefix_tokens
+
+        self._logger.debug(
+            "Extended prefix by %d tokens (incremental prefill %.1f ms, total %.1f ms)",
+            n_new, elapsed_ms, self._prefill_elapsed,
+        )
+
+    @torch.inference_mode()
+    async def generate_edge_only(self, req_idx: int):
+        """Generate using only the draft model autoregressively (router path)."""
+        self._logger.info("Generating sequence (edge-only) req_idx=%d", req_idx)
+
+        util.set_seed(config.seed)
+
+        stop_strings = ["Question:", "</s>", "<|im_end|>"]
+        eos_flag = False
+        stop_string_flag = False
+
+        if not self._prefill_done:
+            self.do_prefill()
+
+        prefill_len = self._prefix_tokens.size(-1)
+        logits = self._prefill_logits
+        cur_pos = prefill_len - 1
+
+        next_token_id = torch.argmax(logits[0, -1, :], dim=-1).unsqueeze(0)
+        generated_ids = [int(next_token_id.item())]
+        cur_pos += 1
+        n_generated = 1
+        self._n_edge_only_tokens += 1
+        step_forward_times = []
+
+        while (
+            n_generated < self._max_new_tokens
+            and not eos_flag
+            and not stop_string_flag
+            and cur_pos < self._engine.max_len - 1
+        ):
+            input_ids_step = next_token_id.unsqueeze(0)
+            position_ids_step = torch.tensor(
+                [[cur_pos]], device=self._device
+            )
+            cache_seq_idx = torch.tensor([cur_pos], device=self._device)
+            cache_batch_idx = torch.tensor([0], device=self._device)
+
+            attn_mask = torch.zeros(
+                1, 1, 1, self._engine.max_len,
+                dtype=self._dtype,
+                device=self._device,
+            )
+            attn_mask[..., : cur_pos + 1] = 1.0
+
+            with util.Timing(device=self._device, mode="sync") as t:
+                logits = self._engine.forward(
+                    input_ids=input_ids_step,
+                    position_ids=position_ids_step,
+                    cache_batch_indices=cache_batch_idx,
+                    cache_seq_indices=cache_seq_idx,
+                    attention_mask=attn_mask,
+                )
+
+            step_forward_times.append(t.elapsed)
+
+            next_token_id = torch.argmax(logits[0, -1, :], dim=-1).unsqueeze(0)
+            generated_ids.append(int(next_token_id.item()))
+            cur_pos += 1
+            n_generated += 1
+            self._n_edge_only_tokens += 1
+
+            if next_token_id.item() == self._tokenizer.eos_token_id:
+                eos_flag = True
+
+            if not eos_flag and n_generated % 10 == 0:
+                lookback_window = min(n_generated, self._max_budget + 20)
+                tail_ids = generated_ids[-lookback_window:]
+                tail_text = self._tokenizer.decode(
+                    tail_ids, skip_special_tokens=False
+                )
+                for stop_str in stop_strings:
+                    if stop_str in tail_text:
+                        self._logger.debug("Stop string '%s' found.", stop_str)
+                        stop_string_flag = True
+                        break
+
+        generated_tensor = torch.tensor(
+            generated_ids, device=self._device
+        ).unsqueeze(0)
+        self._prefix_tokens = torch.cat(
+            [self._prefix_tokens, generated_tensor], dim=-1
+        )
+
+        if eos_flag:
+            self._logger.debug("EOS token found.")
+        elif stop_string_flag:
+            self._logger.debug("Stop string found.")
+        else:
+            self._logger.debug("Max new tokens reached.")
+
+        generated_tokens = self._prefix_tokens[0, self._num_original_tokens:]
+        generated_text = self._tokenizer.decode(
+            generated_tokens, skip_special_tokens=True
+        )
+        self._logger.info(
+            "Finished generating sequence (edge-only) req_idx=%d", req_idx
+        )
+        self._logger.info("Generated sequence: \n%s", generated_text)
+
+        log_entry = {
+            "client_idx": self._client_idx,
+            "req_idx": req_idx,
+            "routing_mode": "edge_only",
+            "prefill_time": self._prefill_elapsed,
+            "router_time": self._router_elapsed,
+            "prompt_tokens": int(self._num_original_tokens),
+            "edge_only": {
+                "n_generated": n_generated,
+                "forward_times": step_forward_times,
+            },
+        }
+        if self._router_score is not None:
+            log_entry["router_score"] = self._router_score
+        self._result_logger.log(log_entry)
+
+        req_summary = {
+            "type": "request_summary",
+            "client_idx": self._client_idx,
+            "req_idx": req_idx,
+            "total_steps": n_generated,
+            "generated_text": generated_text,
+            "switched_to_edge": True,
+            "offload_mode": "router_edge_only",
+            "routing_mode": "edge_only",
+        }
+        accuracy = util.score_benchmark_answer(req_idx, generated_text)
+        if accuracy is not None:
+            req_summary["accuracy"] = accuracy
+        self._result_logger.log(req_summary)
+
+    async def generate_with_router(self, req_idx: int):
+        """Speculative-decoding entry point for router-routed requests.
+
+        ``do_prefill`` + (optional) ``extend_prefix`` ran during the router
+        overlap, but the existing speculative ``generate()`` performs its own
+        prefill warmup. To avoid duplicating engine state we reset the
+        engine + tree against the (possibly suffix-extended) prefix tokens
+        and call the unmodified ``generate()`` path."""
+        self._engine.reset()
+        self._tree = Tree(
+            prefix_tokens=self._prefix_tokens,
+            device=self._device,
+            dtype=self._dtype,
+            max_len=self._engine.max_len,
+        )
+        self._num_original_tokens = self._prefix_tokens.numel()
+        self._prefill_done = False
+        self._prefill_logits = None
+        if self._proactive_client is not None:
+            self._proactive_client._tree = self._tree
+        await self.generate(req_idx)

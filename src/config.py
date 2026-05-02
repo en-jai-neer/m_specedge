@@ -218,6 +218,16 @@ class SpecEdgeClientConfig(metaclass=_ConfigMeta):
             cls.additional_latency_ms = 0
         cls.client_idx = int(cls._from_env("SPECEDGE_CLIENT_IDX"))
 
+        # CARROT router (additive; defaults preserve existing behavior).
+        cls.router_enabled = os.getenv("SPECEDGE_ROUTER_ENABLED", "False") == "True"
+        cls.router_meta = os.getenv("SPECEDGE_ROUTER_META", "")
+        _router_lambda = os.getenv("SPECEDGE_ROUTER_LAMBDA", "")
+        try:
+            cls.router_lambda = float(_router_lambda) if _router_lambda else None
+        except ValueError:
+            cls.router_lambda = None
+        cls.router_device = os.getenv("SPECEDGE_ROUTER_DEVICE", "") or str(cls.device)
+
         cls._initialized = True
 
 
