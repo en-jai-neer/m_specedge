@@ -283,13 +283,26 @@ Note: `chain_grow_threshold=7` makes all steps below 7 use +2 increment → grow
 | HumanEval | 479 | 443 | -8% | 434 | -9% |
 | MMLU-Pro | 332 | 306 | -8% | 298 | -10% |
 
-#### Beam Distribution (chain 57, GSM8K)
+#### Beam Distribution
 
-```
-{3: 698, 5: 1621, 7: 1901}
-```
+| Config | GSM8K beam dist |
+|---|---|
+| bb5 | `{3: 728, 5: 3971}` |
+| chain 57 | `{3: 698, 5: 1621, 7: 1901}` |
 
-Beam=5 trees come from: (1) initial bootstrap before first break (query starts at config `max_beam_len=5`), (2) one fill tree per break recovery cycle (first valid step grows 3→5, second grows 5→7).
+Chain 57's beam=5 trees come from: (1) query bootstrap (`_chain_beam` init to `max_beam_len=5`), (2) fill trees between break and first valid result (`_chain_beam` was reset to 5 after grow_fresh).
+
+#### Chain 37 (3→7 direct, fresh=3 fill=7)
+
+Attempted to skip beam=5 entirely with two code changes:
+1. `_chain_beam` init to `_chain_max_beam` (7) instead of `max_beam_len` (5)
+2. After grow_fresh, `_chain_beam` jumps to `_chain_max_beam` (7) instead of reset to `_break_beam` (3)
+
+**First attempt** (init=7, grow_fresh reset to break_beam=3): beam dist `{3: 4595, 5: 112, 7: 1868}`. Fill trees after break were beam=3 → too shallow for accurate bonus prediction → gate reject 3.4× increase (740→2550) → **throughput dropped to 34.7 tok/s (-14%)**. Beam=3 fill trees are too small to pass the server gate check.
+
+**Second attempt** (init=7, grow_fresh reset to chain_max=7): fresh tree=3, fill trees=7 immediately after break. Results pending.
+
+**Key insight**: break_beam=3 is only for the fresh tree (faster recovery build). Fill trees need a larger beam to maintain gate match accuracy. The original chain 57 behavior (fill at beam=5 after break) was a reasonable middle ground.
 
 #### Analysis
 
@@ -312,19 +325,108 @@ Pipeline benefit scales with network latency. All latency values below are **one
 
 Baseline proactive `max_beam_len` is scaled to fill the RTT window. Both baseline and pipeline use `adaptive: true`.
 
-| One-way | BL pro_beam | BL GSM8K | Pipe GSM8K | Δ | BL SpecBench | Pipe SpecBench | Δ |
-|---|---|---|---|---|---|---|---|
-| 0ms | 5 | 54.0 | — | — | 42.7 | — | — |
-| 25ms | 8 | 45.1 | 44.5 | -1.4% | 31.4 | 31.3 | -0.2% |
-| 50ms | 12 | 37.6 | 40.2 | **+6.7%** | 23.9 | 26.5 | **+10.8%** |
-| 100ms | 20 | 29.8 | 31.5 | **+5.5%** | 17.7 | 19.1 | **+8.1%** |
+#### Per-dataset results (6 benchmarks)
 
-- At 25ms one-way (RTT ~120ms): pipeline overhead ≈ benefit → breakeven.
+**25ms one-way (RTT ~120ms) — breakeven:**
+
+| Dataset | BL | Pipe | Δ |
+|---|---|---|---|
+| MATH500 | 49.5 | 49.1 | -0.8% |
+| HumanEval | 46.2 | 45.6 | -1.3% |
+| GSM8K | 45.1 | 44.5 | -1.4% |
+| MMLU-Pro | 39.9 | 38.0 | -4.8% |
+| SpecBench | 31.4 | 31.3 | -0.3% |
+| IFEval | 24.4 | **25.1** | **+2.9%** |
+
+**100ms one-way (RTT ~270ms) — pipeline wins all benchmarks:**
+
+| Dataset | BL | Pipe | Δ |
+|---|---|---|---|
+| MATH500 | 37.3 | **37.7** | **+1.1%** |
+| HumanEval | 29.6 | **32.2** | **+8.8%** |
+| GSM8K | 29.8 | **31.5** | **+5.7%** |
+| MMLU-Pro | 22.2 | **24.5** | **+10.4%** |
+| SpecBench | 17.7 | **19.1** | **+7.9%** |
+| IFEval | 13.4 | **14.4** | **+7.5%** |
+
+Server utilization at 100ms: pipeline **82-98%** vs baseline 47-53%.
+
+- At 25ms one-way (RTT ~120ms): pipeline overhead ≈ benefit → breakeven. Only IFEval benefits (+2.9%).
 - At 50ms one-way (RTT ~170ms): pipeline depth=2-3, consistent +7-11% improvement.
-- At 100ms one-way (RTT ~270ms): pipeline maintains +5-8% advantage. Baseline's deeper proactive tree (beam=20) partially closes the gap vs 50ms, but pipeline's overlapping fill trees still win.
-- Pipeline advantage is consistent at +5-11% across 50ms and 100ms one-way latencies.
+- At 100ms one-way (RTT ~270ms): **pipeline wins all 6 benchmarks** (+1-10%). Server utilization nearly saturated (96-98% on GSM8K/MATH500/SpecBench).
+- Pipeline advantage is consistent at +5-10% across 50ms and 100ms one-way latencies.
 
 ![RTT Sweep Comparison](rtt_sweep_comparison.png)
+
+### Vanilla Fixed BL vs Adaptive BL (2026-05-02)
+
+"Vanilla" = fixed tree: main beam_len=4, proactive beam_len=3, adaptive=false.
+"Adaptive" = dynamic proactive depth: main beam_len=5, proactive beam_len=8, adaptive=true (EMA-based depth).
+
+Both run on A100 edge (quorra1) → A100 server (kingpin1). Latency is one-way (`additional_latency_ms` applied to both server and client).
+
+#### 0ms one-way (RTT ~70ms)
+
+Only SpecBench + GSM8K have adaptive results at 0ms.
+
+| Benchmark | Vanilla (bl4+p3) | Adaptive (bl5+p8) | Δ |
+|---|---|---|---|
+| SpecBench | 39.6 | 41.1 | **+3.9%** |
+| GSM8K | 50.0 | 52.1 | **+4.2%** |
+| Math500 | 53.7 | — | — |
+| HumanEval | 44.9 | — | — |
+| IFEval | 33.4 | — | — |
+| MMLU-Pro | 37.9 | — | — |
+
+At 0ms, adaptive tree barely helps (+4%). Edge forward time (~15ms) is fast enough that proactive depth=3-4 already fills the RTT window even with a small tree. Larger trees (adaptive bl5+p8) add build time without proportional acceptance gain.
+
+#### 25ms one-way (RTT ~120ms)
+
+| Benchmark | Vanilla (bl4+p3) | Adaptive (bl5+p8) | Δ |
+|---|---|---|---|
+| SpecBench | 28.4 | 30.3 | **+6.9%** |
+| GSM8K | 35.7 | 43.4 | **+21.4%** |
+| Math500 | 38.1 | 47.9 | **+25.8%** |
+| HumanEval | 32.5 | 37.0 | **+13.9%** |
+| IFEval | 24.0 | 23.9 | -0.6% |
+| MMLU-Pro | 27.4 | 29.8 | **+9.0%** |
+
+At 25ms, adaptive provides substantial improvement on benchmarks with high accept rates (GSM8K +21%, Math500 +26%), where deeper proactive trees yield more valid tokens per RTT. IFEval shows no benefit — long-form output has low accept rate, so deeper trees just waste build time.
+
+#### 50ms one-way (RTT ~170ms) — vanilla only
+
+No adaptive results at 50ms (only jitter/noise variants exist). Vanilla results for reference:
+
+| Benchmark | Vanilla (bl4+p3) |
+|---|---|
+| SpecBench | 20.5 |
+| GSM8K | 24.3 |
+| Math500 | 25.4 |
+| HumanEval | 22.5 |
+| IFEval | 17.9 |
+| MMLU-Pro | 19.6 |
+
+#### Comprehensive Comparison Table (all configs, tok/s)
+
+| Latency | Config | SpecBench | GSM8K | Math500 | HumanEval | IFEval | MMLU-Pro |
+|---|---|---|---|---|---|---|---|
+| 0ms | Vanilla BL | 39.6 | 50.0 | 53.7 | 44.9 | 33.4 | 37.9 |
+| 0ms | Adaptive BL | 41.1 | 52.1 | — | — | — | — |
+| 25ms | Vanilla BL | 28.4 | 35.7 | 38.1 | 32.5 | 24.0 | 27.4 |
+| 25ms | Adaptive BL | 30.3 | 43.4 | 47.9 | 37.0 | 23.9 | 29.8 |
+| 25ms | Pipeline bb5 | 30.3 | 42.8 | 47.5 | 36.7 | 24.6 | 28.9 |
+| 50ms | Vanilla BL | 20.5 | 24.3 | 25.4 | 22.5 | 17.9 | 19.6 |
+| 50ms | Pipeline bb5 | 25.6 | 38.5 | 43.8 | 32.2 | 20.1 | 24.6 |
+| 100ms | Adaptive BL | 17.1 | 28.5 | 35.8 | 23.3 | 13.0 | 16.9 |
+| 100ms | Pipeline bb5 | 18.4 | 30.1 | 36.1 | 24.9 | 14.1 | 18.1 |
+
+#### Key Takeaways
+
+1. **0ms**: Tree size barely matters (+4%). Local network → short RTT → proactive fills the window regardless of tree depth.
+2. **25ms**: Adaptive vs Vanilla shows +7-26% depending on benchmark accept rate. Pipeline ≈ Adaptive BL (within ±2%).
+3. **50ms**: Pipeline beats Vanilla by +12-60% — but this comparison is unfair (pipeline uses adaptive bl5+p8). Need adaptive BL at 50ms for apples-to-apples.
+4. **100ms**: Pipeline beats Adaptive BL by +5-8% — genuine pipeline overlap benefit at high latency.
+5. **Pipeline vs Adaptive BL at 25ms**: nearly identical throughput. Pipeline overhead cancels out the overlap benefit at this latency.
 
 ### Summary
 

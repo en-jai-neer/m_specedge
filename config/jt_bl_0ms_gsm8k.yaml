@@ -19,7 +19,7 @@ server:
   cache_prefill: true
   additional_latency_ms: 0
 client:
-  host: kingpin1.crnch.gatech.edu:9000
+  host: kingpin1.crnch.gatech.edu:8000
   process_name: client
   draft_model: Qwen/Qwen3-1.7B
   dataset: gsm8k
@@ -29,16 +29,16 @@ client:
   sample_req_cnt: 56
   req_offset: 0
   max_n_beams: 32
-  max_beam_len: 5
+  max_beam_len: 4
   max_branch_width: 16
   max_budget: 32
   phase_switching: false
   phase_confidence_threshold: 0.99
-  phase_min_tokens: 10
+  phase_min_tokens: 3
   proactive:
     type: included
     max_n_beams: 32
-    max_beam_len: 5
+    max_beam_len: 8
     max_branch_width: 16
     max_budget: 32
     confidence_threshold: -0.3

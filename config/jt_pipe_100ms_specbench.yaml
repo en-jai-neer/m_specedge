@@ -19,7 +19,7 @@ server:
   cache_prefill: true
   additional_latency_ms: 100
 client:
-  host: kingpin1.crnch.gatech.edu:9000
+  host: kingpin1.crnch.gatech.edu:8000
   process_name: client
   draft_model: Qwen/Qwen3-1.7B
   dataset: specbench

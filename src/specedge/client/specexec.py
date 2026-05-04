@@ -1166,7 +1166,7 @@ class SpecExecClient:
                         actual_proactive_depth,
                         avg_forward_cost,
                     ) = self._proactive_client.draft(
-                        time_budget=SpecExecClient._shared_proactive_time_budget,
+                        time_budget=SpecExecClient._shared_proactive_time_budget if self._adaptive_proactive else None,
                     )
                 proactive_draft_t = _pro_t.elapsed
             _vt3 = _time.perf_counter()
@@ -1783,9 +1783,10 @@ class SpecExecClient:
             input_token_map_bool[target_parent_indices] = True
 
         # Budget trim: ensure input doesn't exceed server's max beam size
+        _target_size = self._max_n_beams + 1  # fixed size for all verify requests
         n_input = input_token_map_bool.sum().item()
-        if n_input > self._max_n_beams + 1:
-            excess = n_input - (self._max_n_beams + 1)
+        if n_input > _target_size:
+            excess = n_input - _target_size
             drop_indices = (
                 self._tree.logprobs[target_token_indices]
                 .topk(k=excess, largest=False)
@@ -1859,7 +1860,15 @@ class SpecExecClient:
                 sel = torch.tensor([], dtype=torch.long, device=self._device)
             else:
                 from specedge.network.grpc import decode
-                sel = decode(resp.selection, device=self._device, dtype=torch.long, shape=_n_input)
+                _actual_size = len(resp.selection) // 8  # int64 = 8 bytes
+                if _actual_size != _n_input:
+                    import logging
+                    logging.getLogger("specedge").warning(
+                        "SELECTION_MISMATCH: expected=%d actual=%d — treating as rejection", _n_input, _actual_size)
+                    # Size mismatch = stale response from wrong tree → reject all
+                    sel = torch.zeros(_n_input, dtype=torch.long, device=self._device)
+                else:
+                    sel = decode(resp.selection, device=self._device, dtype=torch.long, shape=_n_input)
             return (sel, resp.prefill, resp.server_e2e_ms, resp.gap_accepted,
                     resp.gap_total, gap_corrected, resp.speculative_verified, resp.speculative_selection)
 
@@ -2534,7 +2543,7 @@ class SpecExecClient:
             # Chain-aware dynamic beam: grow on valid, reset on break
             if _chain_max_beam > 0:
                 if speculation_valid:
-                    _step = _chain_max_beam - _chain_beam  # jump directly to max
+                    _step = 2 if _chain_beam < _chain_grow_threshold else 1
                     _chain_beam = min(_chain_beam + _step, _chain_max_beam)
                 else:
                     _chain_beam = _break_beam if _break_beam > 0 else self._max_beam_len

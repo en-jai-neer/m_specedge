@@ -67,26 +67,42 @@ Baseline uses adaptive proactive with `max_beam_len` scaled to fill RTT: beam=5 
 
 Pipeline provides consistent +5-11% improvement at +50ms and above. At +25ms, pipeline overhead ≈ benefit.
 
-## Jetson Baseline Results (Measured)
+## Jetson Results (Measured, 0ms one-way latency)
 
-| Config | Dataset | Queries | Tokens | tok/s | A100 BL | Ratio |
-|---|---|---|---|---|---|---|
-| Jetson BL 0ms | SpecBench | 32 | 6706 | **15.2** | 42.7 | 36% |
+| Config | Dataset | Queries | tok/s | break% | util% | A100 BL | Ratio |
+|---|---|---|---|---|---|---|---|
+| Jetson BL 0ms | SpecBench | 32 | **15.2** | 0% | 19.6% | 42.7 | 36% |
+| Jetson Pipe 0ms | SpecBench | 32 | **10.2** | 51.0% | 16.1% | — | — |
 
-- Jetson draft tree (beam=4): ~300ms per step (visible in timeline as large green blocks)
-- Server mostly idle between verifications — edge is the bottleneck
-- Proactive depth 1-2 only (avg 1.5) — too slow for deeper speculation
+Pipeline is **-33% slower** than baseline on Jetson at 0ms latency:
+- Edge build time (~300ms) >> RTT (~70ms) → pipeline depth=1, no overlap benefit
+- Pipeline overhead (speculative accept, gate check, rollback) adds ~100ms per step
+- Break rate 51% (vs 0% baseline) — speculative accept errors cause frequent rebuilds
+- Server utilization actually drops (16.1% vs 19.6%) — pipeline's overhead starves the server
 
 ## Predictions for Jetson Pipeline
 
-| One-way | Jetson BL (est.) | Jetson Pipe (est.) | Δ | Reasoning |
-|---|---|---|---|---|
-| 0ms | 15.2 (measured) | ~14-15 | ~0% | depth=1, overhead only |
-| 50ms | ~12 | ~12-13 | ±3% | Transition, break beam starts helping |
-| 100ms | ~10 | ~11-12 | +5-15% | depth=2-3, break beam saves 85ms/break |
-| 200ms | ~7 | ~9-10 | +15-30% | depth=3-4, strong pipeline |
+### SpecBench (32q)
 
-**Crossover point** (where pipeline beats baseline) expected around 50-100ms one-way, where RTT exceeds Jetson build time (~170ms).
+| One-way | Jetson BL | Jetson Pipe | Δ |
+|---|---|---|---|
+| 0ms | **15.2** | 10.2 | **-33%** |
+| 50ms | **13.4** | 10.1 | **-25%** |
+| 100ms | **11.5** | 10.6 | **-8%** |
+
+### GSM8K (56q)
+
+| One-way | Jetson BL | Jetson Pipe | Δ | BL acc | Pipe acc |
+|---|---|---|---|---|---|
+| 0ms | **18.2** | 11.8 | **-35%** | 52/56 | 38/56 |
+| 50ms | **17.6** | 11.8 | **-33%** | 52/56 | 38/56 |
+| 100ms | **16.1** | 15.1 | **-6%** | 52/56 | 51/56 |
+
+Note: Pipeline 0ms and 50ms GSM8K produce identical results — Jetson build time (~200ms) dominates, making +50ms server sleep negligible. At 100ms (RTT ~400ms), pipeline depth increases and gap closes to -6%.
+
+Pipeline accuracy drops at 0ms/50ms (38/56 vs 52/56) due to high break rate (42%) causing incorrect speculative token accumulation. At 100ms accuracy recovers (51/56).
+
+**Crossover point** not yet reached at 100ms one-way. Expected around 150-200ms, where RTT (~400-500ms) significantly exceeds Jetson build time (~200ms) and pipeline depth reaches 2-3.
 
 ## Potential Optimizations for Slow Edge
 

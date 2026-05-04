@@ -149,6 +149,12 @@ class Tree:
             src_indices = seq_indices[seq_indices >= self.prefix_len]
             dest_indices = torch.arange(self.prefix_len, new_len, device=self._device)
 
+            # Safety: truncate to shorter length if mismatch (async race)
+            if src_indices.numel() != dest_indices.numel():
+                n = min(src_indices.numel(), dest_indices.numel())
+                src_indices = src_indices[:n]
+                dest_indices = dest_indices[:n]
+
             self.tokens[dest_indices] = self.tokens[src_indices]
             self.positions[dest_indices] = dest_indices
             self.parents[dest_indices] = dest_indices - 1
