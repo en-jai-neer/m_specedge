@@ -2293,6 +2293,13 @@ class SpecExecClient:
         _chain_grow_threshold = int(os.environ.get("SPECEDGE_CHAIN_GROW_THRESHOLD", "0"))  # below: +2, above: +1
         _chain_beam = self._max_beam_len  # current chain beam (starts at config default)
 
+        # --- Jitter resilience (Approach B + C) ---
+        _ema_break_rate = 0.5  # EMA of break rate (init conservative)
+        _rtt_variance = 0.0   # EMA of RTT variance (for jitter detection)
+        _rtt_std = 0.0        # sqrt of _rtt_variance
+        _cov = 0.0            # coefficient of variation (std/mean)
+        _depth_target = 1     # effective pipeline depth target
+
         async def _build_send_spec(gate_token=None):
             """Build verify request from current tree, send, spec_accept, grow next."""
             nonlocal _ema_build_time, _adaptive_depth, _adaptive_beam_len, _chain_beam
@@ -2392,7 +2399,8 @@ class SpecExecClient:
             },
         })
         _bootstrap_count = 1
-        for _ in range(min(max_pipeline, _adaptive_depth) - 1):
+        _boot_depth = min(max_pipeline, _adaptive_depth, max(2, int(1.0 / max(_ema_break_rate, 0.1))))
+        for _ in range(_boot_depth - 1):
             await asyncio.sleep(0)  # yield to receive responses
             if pending[0][0].done():
                 break  # result arrived — process it before building more
@@ -2434,6 +2442,12 @@ class SpecExecClient:
                     _ema_actual_rtt = _actual_rtt_ms
                 else:
                     _ema_actual_rtt = 0.5 * _actual_rtt_ms + 0.5 * _ema_actual_rtt
+                # Track RTT variance for jitter detection (Approach C)
+                _rtt_diff = _actual_rtt_ms - _ema_actual_rtt
+                _rtt_variance = 0.1 * (_rtt_diff ** 2) + 0.9 * _rtt_variance
+                _rtt_std = math.sqrt(_rtt_variance)
+                _cov = _rtt_std / max(_ema_actual_rtt, 1)
+
                 # Update adaptive depth using actual RTT
                 if _ema_build_time and _ema_build_time > 0:
                     _adaptive_depth = max(1, math.ceil(_ema_actual_rtt / _ema_build_time))
@@ -2464,7 +2478,9 @@ class SpecExecClient:
                     task, meta, spec = await _build_send_spec()
                     pending.append((task, meta, spec, epoch))
                     _cur = 1
-                    _eff = min(max_pipeline, _adaptive_depth)
+                    _eff = min(max_pipeline, _adaptive_depth,
+                               max(2, int(1.0 / max(_ema_break_rate, 0.1))),
+                               max(2, int(3 / (1 + _cov * 2))) if _cov > 0.1 else max_pipeline)
                     while _cur < _eff and not eos_flag and self._prefix_tokens.numel() < max_total:
                         await asyncio.sleep(0)  # yield to receive responses
                         if pending and pending[0][0].done():
@@ -2540,6 +2556,9 @@ class SpecExecClient:
                 _t_rollback_ms = (_time.perf_counter() - _t_rb0) * 1000
                 pending.clear()
 
+            # Update break rate EMA (Approach B)
+            _ema_break_rate = 0.1 * (0.0 if speculation_valid else 1.0) + 0.9 * _ema_break_rate
+
             # Chain-aware dynamic beam: grow on valid, reset on break
             if _chain_max_beam > 0:
                 if speculation_valid:
@@ -2580,6 +2599,7 @@ class SpecExecClient:
 
             _first_tree_meta = None
             _fill_count = 0
+            _depth_target = 1  # updated below if fill trees are sent
             if not eos_flag and self._prefix_tokens.numel() < max_total:
                 if not speculation_valid:
                     # Break: grow fresh tree from confirmed prefix
@@ -2610,8 +2630,13 @@ class SpecExecClient:
                                           (_time.perf_counter() - _recv_time) * 1000)
 
                 # Fill speculation chain to target depth (all trees use predicted gate)
+                # Approach B: cap depth by break rate (fewer fills when breaks are frequent)
+                # min=2: always allow 1 fill (overlaps build with RTT). Only cap deep fills.
+                _break_aware_depth = max(2, int(1.0 / max(_ema_break_rate, 0.1)))
+                # Approach C: cap depth by RTT variance (fewer fills under jitter)
+                _jitter_cap = max(2, int(3 / (1 + _cov * 2))) if _cov > 0.1 else max_pipeline
+                _depth_target = min(max_pipeline, _adaptive_depth, _break_aware_depth, _jitter_cap)
                 _cur_pending = sum(1 for *_, e in pending if e == epoch)
-                _depth_target = min(max_pipeline, _adaptive_depth)
                 while _cur_pending < _depth_target and not eos_flag and self._prefix_tokens.numel() < max_total:
                     await asyncio.sleep(0)
                     if pending and pending[0][0].done():
@@ -2644,6 +2669,9 @@ class SpecExecClient:
                     "chain_beam": _chain_beam if _chain_max_beam > 0 else None,
                     "ema_build_ms": _ema_build_time,
                     "ema_actual_rtt_ms": _ema_actual_rtt,
+                    "rtt_std_ms": round(_rtt_std, 1),
+                    "ema_break_rate": round(_ema_break_rate, 3),
+                    "depth_target": _depth_target,
                     "ema_accepted": _ema_accepted,
                     "actual_rtt_ms": _actual_rtt_ms,
                     "process_ms": _process_ms,
@@ -2699,6 +2727,12 @@ class SpecExecClient:
                 self._tree.tokens[topk_children[i]].clone() for i in range(1, k)
             ]
 
+            # Approach A: store confidence for gate decision
+            # top1_logprob: higher (closer to 0) = more confident
+            # margin: gap between top-1 and top-2 (larger = more confident)
+            self._spec_confidence = topk_lp[0].item()
+            self._spec_margin = (topk_lp[0] - topk_lp[1]).item() if k >= 2 else 10.0
+
             # Mark all top-K children as CANDIDATE so _grow_tree grows all branches
             for child in topk_children:
                 self._tree.status[child] = self._tree.CANDIDATE
@@ -2716,3 +2750,5 @@ class SpecExecClient:
             spec_info["predicted_bonus"] = None
             spec_info["predicted_bonus_extras"] = []
             self._last_predicted_bonus = None
+            self._spec_confidence = -10.0
+            self._spec_margin = 0.0
