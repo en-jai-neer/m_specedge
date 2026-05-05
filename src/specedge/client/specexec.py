@@ -2294,6 +2294,8 @@ class SpecExecClient:
         _chain_beam = self._max_beam_len  # current chain beam (starts at config default)
 
         # --- Jitter resilience (Approach B + C) ---
+        _use_break_depth = os.environ.get("SPECEDGE_USE_BREAK_DEPTH", "1") == "1"  # Approach B
+        _use_jitter_cap = os.environ.get("SPECEDGE_USE_JITTER_CAP", "1") == "1"    # Approach C
         _ema_break_rate = 0.5  # EMA of break rate (init conservative)
         _rtt_variance = 0.0   # EMA of RTT variance (for jitter detection)
         _rtt_std = 0.0        # sqrt of _rtt_variance
@@ -2399,7 +2401,8 @@ class SpecExecClient:
             },
         })
         _bootstrap_count = 1
-        _boot_depth = min(max_pipeline, _adaptive_depth, max(2, int(1.0 / max(_ema_break_rate, 0.1))))
+        _boot_depth = min(max_pipeline, _adaptive_depth,
+                         max(2, int(1.0 / max(_ema_break_rate, 0.1))) if _use_break_depth else max_pipeline)
         for _ in range(_boot_depth - 1):
             await asyncio.sleep(0)  # yield to receive responses
             if pending[0][0].done():
@@ -2479,8 +2482,8 @@ class SpecExecClient:
                     pending.append((task, meta, spec, epoch))
                     _cur = 1
                     _eff = min(max_pipeline, _adaptive_depth,
-                               max(2, int(1.0 / max(_ema_break_rate, 0.1))),
-                               max(2, int(3 / (1 + _cov * 2))) if _cov > 0.1 else max_pipeline)
+                               max(2, int(1.0 / max(_ema_break_rate, 0.1))) if _use_break_depth else max_pipeline,
+                               max(2, int(3 / (1 + _cov * 2))) if (_use_jitter_cap and _cov > 0.1) else max_pipeline)
                     while _cur < _eff and not eos_flag and self._prefix_tokens.numel() < max_total:
                         await asyncio.sleep(0)  # yield to receive responses
                         if pending and pending[0][0].done():
@@ -2632,9 +2635,9 @@ class SpecExecClient:
                 # Fill speculation chain to target depth (all trees use predicted gate)
                 # Approach B: cap depth by break rate (fewer fills when breaks are frequent)
                 # min=2: always allow 1 fill (overlaps build with RTT). Only cap deep fills.
-                _break_aware_depth = max(2, int(1.0 / max(_ema_break_rate, 0.1)))
+                _break_aware_depth = max(2, int(1.0 / max(_ema_break_rate, 0.1))) if _use_break_depth else max_pipeline
                 # Approach C: cap depth by RTT variance (fewer fills under jitter)
-                _jitter_cap = max(2, int(3 / (1 + _cov * 2))) if _cov > 0.1 else max_pipeline
+                _jitter_cap = max(2, int(3 / (1 + _cov * 2))) if (_use_jitter_cap and _cov > 0.1) else max_pipeline
                 _depth_target = min(max_pipeline, _adaptive_depth, _break_aware_depth, _jitter_cap)
                 _cur_pending = sum(1 for *_, e in pending if e == epoch)
                 while _cur_pending < _depth_target and not eos_flag and self._prefix_tokens.numel() < max_total:
