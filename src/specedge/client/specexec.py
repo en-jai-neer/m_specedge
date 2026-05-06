@@ -160,17 +160,12 @@ class SpecExecClient:
         util.set_seed(config.seed)
         step_idx = 0
 
-        # Prefill phase
-        self._logger.debug("Prefill phase: req_idx=%d, step_idx=%d", req_idx, step_idx)
-        warmup_tokens = await self._cycle(req_idx, step_idx, prefill=True)
-        self._prefix_tokens = torch.cat([self._prefix_tokens, warmup_tokens], dim=-1)
-
-        # Continuous async mode: fully pipelined draft+verify
+        # Continuous async mode: fully pipelined draft+verify (handles its own prefill)
         _use_continuous_async = (
             os.environ.get("SPECEDGE_PIPELINED", "0") == "1"
         )
         if _use_continuous_async:
-            self._logger.info("ASYNC: using continuous async draft loop")
+            self._logger.info("ASYNC: using continuous async draft loop (pipeline prefill)")
             # Reset proactive state — async loop doesn't use proactive
             if self._proactive_client is not None:
                 self._proactive_draft = False
@@ -197,6 +192,11 @@ class SpecExecClient:
                 req_summary["accuracy"] = accuracy
             self._result_logger.log(req_summary)
             return
+
+        # Baseline path: prefill via _cycle
+        self._logger.debug("Prefill phase: req_idx=%d, step_idx=%d", req_idx, step_idx)
+        warmup_tokens = await self._cycle(req_idx, step_idx, prefill=True)
+        self._prefix_tokens = torch.cat([self._prefix_tokens, warmup_tokens], dim=-1)
 
         step_idx = 1
         eos_flag = False
@@ -1759,12 +1759,17 @@ class SpecExecClient:
     # Continuous Async Draft (SPECEDGE_PIPELINED=1)
     # ================================================================
 
-    def _build_verify_request(self, req_idx: int, pipeline_token_id=None):
+    def _build_verify_request(self, req_idx: int, pipeline_token_id=None,
+                              prefill: bool = False, prefix=None):
         """Preprocess tree and send verify request to server (non-blocking).
 
         Args:
             pipeline_token_id: If set, signals to server this is a pipeline-dependent
                 request. Server will skip processing if its last bonus != this token.
+            prefill: When True, server prefills KV from `prefix` before tree verify.
+                Used by pipeline mode's first request (replaces baseline's
+                _cycle(prefill=True) → _validate_tree path).
+            prefix: Prompt string for server-side prefill (required when prefill=True).
 
         Returns (asyncio.Task, metadata_dict). Metadata contains cloned
         tensors needed to interpret the server result after tree is modified.
@@ -1838,8 +1843,8 @@ class SpecExecClient:
             cache_seq_indices=cache_seq_indices,
             attention_mask=attention_mask,
             parent_indices=target_parent_indices,
-            prefill=False,
-            prefix=None,
+            prefill=prefill,
+            prefix=prefix,
             speculative_token_id=pipeline_token_id,
         )
 
@@ -2302,11 +2307,23 @@ class SpecExecClient:
         _cov = 0.0            # coefficient of variation (std/mean)
         _depth_target = 1     # effective pipeline depth target
 
-        async def _build_send_spec(gate_token=None):
-            """Build verify request from current tree, send, spec_accept, grow next."""
+        async def _build_send_spec(gate_token=None, skip_post_grow=False,
+                                   prefill=False, prefix=None):
+            """Build verify request from current tree, send, spec_accept, grow next.
+
+            skip_post_grow: skip the post-send spec_accept + grow_tree (used at
+            bootstrap with depth=1 so first cycle behaves like baseline).
+            prefill/prefix: forward to _build_verify_request for pipeline's
+            first request (server prefills KV from prefix before tree verify).
+            """
             nonlocal _ema_build_time, _adaptive_depth, _adaptive_beam_len, _chain_beam
             _bt0 = _time.perf_counter()
-            task, metadata = self._build_verify_request(req_idx, pipeline_token_id=gate_token)
+            task, metadata = self._build_verify_request(
+                req_idx, pipeline_token_id=gate_token,
+                prefill=prefill, prefix=prefix,
+            )
+            if prefill:
+                metadata["_is_prefill"] = True
             _t_sent = _time.perf_counter()
             metadata["_send_time"] = _t_sent
             metadata["_send_abs"] = (_t_sent - _t0) * 1000  # ms from t0
@@ -2314,7 +2331,7 @@ class SpecExecClient:
 
             # Yield after send — if a result arrived, skip spec+grow (save 50ms)
             await asyncio.sleep(0)
-            _skip_spec = os.environ.get("SPECEDGE_NO_SPEC", "0") == "1"
+            _skip_spec = os.environ.get("SPECEDGE_NO_SPEC", "0") == "1" or skip_post_grow
             _early_exit = (pending and pending[0][0].done())
             if _skip_spec or _early_exit:
                 spec_info = {"predicted_fresh": torch.tensor([], device=self._device),
@@ -2323,6 +2340,9 @@ class SpecExecClient:
                              "orig_end": self._tree.end}
                 metadata["_spec_ms"] = 0
                 metadata["_grow_ms"] = 0
+                # Ensure _last_predicted_bonus exists for downstream gate_token use
+                if not hasattr(self, '_last_predicted_bonus') or self._last_predicted_bonus is None:
+                    self._last_predicted_bonus = None
             else:
                 _t_spec0 = _time.perf_counter()
                 spec_info = self._speculative_accept()
@@ -2378,19 +2398,30 @@ class SpecExecClient:
             # Note: adaptive depth is updated in main loop using actual RTT EMA
             return task, metadata, spec_info
 
-        # Bootstrap: fill pipeline, but stop early if a result arrives
+        # Pipeline prefill: engine.prefill on prompt + initial speculation tree
+        # (depth=max_beam_len), then send verify with prefill=True so server
+        # prefills its KV from `prefix` before tree verify.
+        # _build_send_spec runs spec_accept + _grow_tree(False) for next fill
+        # immediately after sending — fills overlap with the prefill RTT.
         _tg0 = _time.perf_counter()
-        self._grow_tree(prefill=False)
+        self._grow_tree(prefill=True)
         _initial_grow_ms = (_time.perf_counter() - _tg0) * 1000
         _abs_grow_start = (_tg0 - _t0) * 1000
-        task, meta, spec = await _build_send_spec()
+        _boot_depth_override = int(os.environ.get("SPECEDGE_BOOT_DEPTH", "0"))
+        _skip_first_post_grow = (_boot_depth_override == 1)
+        task, meta, spec = await _build_send_spec(
+            skip_post_grow=_skip_first_post_grow,
+            prefill=True, prefix=self._prompt,
+        )
         pending.append((task, meta, spec, epoch))
         self._result_logger.log({
             "client_idx": self._client_idx, "req_idx": req_idx,
             "step_idx": 0, "phase": "bootstrap",
             "target": {
                 "phase": "bootstrap",
+                "is_prefill": True,
                 "abs_grow_start": _abs_grow_start,
+                "abs_send_start": _abs_grow_start,
                 "initial_grow_ms": _initial_grow_ms,
                 "abs_tree_sent": meta.get("_send_abs", 0),
                 "abs_bsg_end": meta.get("_bsg_end_abs", 0),
@@ -2403,6 +2434,10 @@ class SpecExecClient:
         _bootstrap_count = 1
         _boot_depth = min(max_pipeline, _adaptive_depth,
                          max(2, int(1.0 / max(_ema_break_rate, 0.1))) if _use_break_depth else max_pipeline)
+        # Optional override: set SPECEDGE_BOOT_DEPTH to limit bootstrap fill (e.g., 1 = no pre-fill)
+        _boot_depth_override = int(os.environ.get("SPECEDGE_BOOT_DEPTH", "0"))
+        if _boot_depth_override > 0:
+            _boot_depth = _boot_depth_override
         for _ in range(_boot_depth - 1):
             await asyncio.sleep(0)  # yield to receive responses
             if pending[0][0].done():
@@ -2603,6 +2638,7 @@ class SpecExecClient:
             _first_tree_meta = None
             _fill_count = 0
             _depth_target = 1  # updated below if fill trees are sent
+            _grow_fresh_ms = 0
             if not eos_flag and self._prefix_tokens.numel() < max_total:
                 if not speculation_valid:
                     # Break: grow fresh tree from confirmed prefix
@@ -2691,6 +2727,7 @@ class SpecExecClient:
                     "abs_recv": _recv_abs,
                     "abs_process_start": _process_start_abs,
                     "abs_send_start": _send_phase_start_abs,
+                    "grow_fresh_ms": _grow_fresh_ms if not speculation_valid else 0,
                     "abs_tree_sent": (_first_tree_meta or meta).get("_send_abs", 0),
                     "abs_bsg_end": (_first_tree_meta or meta).get("_bsg_end_abs", 0),
                     "abs_log": _t_log_abs,
@@ -2701,12 +2738,15 @@ class SpecExecClient:
             _gate_skip_events.clear()
             step_idx += 1
 
-        # Drain remaining pending results (prevent stale requests for next query)
-        for task, _, _, _ in pending:
-            try:
-                await asyncio.wait_for(task, timeout=10.0)
-            except Exception:
-                pass
+        # On EOS: drop pending refs without awaiting. Server chain_reject path
+        # returns near-instantly (no forward), and the receiver task still
+        # set_result()s into orphan futures held by _resp_futures.
+        if not eos_flag:
+            for task, _, _, _ in pending:
+                try:
+                    await asyncio.wait_for(task, timeout=10.0)
+                except Exception:
+                    pass
         pending.clear()
 
         self._logger.info("ASYNC: finished req_idx=%d, steps=%d, eos=%s", req_idx, step_idx, eos_flag)

@@ -1339,6 +1339,20 @@ class InferenceController:
                     self._resp_pipe.send((resp_data, client_idx.item(), _sid))
                 _t_bl_resp1 = _time.perf_counter()
                 bonus_per_batch = self._reorder_kv_cache(selection=selection)
+                # Populate _inf_last_bonus so subsequent gated fills (pipeline mode
+                # bootstrap: prefill no-gate, then fills gate against prefill bonus)
+                # can match. Without this, fill1 gate_check sees None and rejects.
+                if not hasattr(self, '_inf_last_bonus'):
+                    self._inf_last_bonus = {}
+                for batch_idx, client_idx in enumerate(self._client_indices):
+                    if client_idx == -1:
+                        continue
+                    _cid = client_idx.item()
+                    _n_accepted = actual_n_beams_per_batch[batch_idx]
+                    if _n_accepted > 0:
+                        _bonus = int(self._pipeline_bonus[batch_idx])
+                        _last_fresh = int(self._pipeline_last_fresh[batch_idx])
+                        self._inf_last_bonus[_cid] = (_last_fresh, _bonus)
                 _t_bl_reorder1 = _time.perf_counter()
                 try:
                     with open("/tmp/inf_timing.log", "a") as _hf:
@@ -1443,6 +1457,43 @@ class InferenceController:
         for b in range(self._batch_size):
             la = last_accepted[b].item()
             self._pipeline_last_fresh[b] = self._input_ids[b, la + 1].item() if la + 1 < self._input_ids.size(1) else 0
+
+        # EOS detection: if any token client will commit is EOS, set chain_broken.
+        # Client commits fresh (= accepted draft tokens, scattered in input_ids
+        # along the accepted path) + bonus (= server's selection at last accepted).
+        # We check both: bonus directly, plus draft tokens on the accepted chain
+        # via the best-sequence attention mask.
+        _EOS_TOKEN_ID = int(getattr(config, 'eos_token_id', 151645))  # Qwen3 default
+        if not hasattr(self, '_chain_broken'):
+            self._chain_broken = {}
+        for batch_idx in range(self._batch_size):
+            client_idx = self._client_indices[batch_idx]
+            if client_idx == -1:
+                continue
+            cid = client_idx.item()
+            la = last_accepted[batch_idx].item()
+            bonus_eos = int(self._pipeline_bonus[batch_idx]) == _EOS_TOKEN_ID
+            fresh_eos = False
+            if la > 0:
+                # Best path: positions on attention mask of last accepted node.
+                # last_accepted_indices points to the tree position of the deepest
+                # accepted node (offset within batch's input region).
+                _depth_idx = int(last_accepted_indices[batch_idx].item())
+                # +1 because position 0 (root) is the gate/parent, candidates start at 1
+                _path_pos = _depth_idx + 1
+                if _path_pos < self._input_ids.size(1):
+                    _path_mask = self._attention_mask[
+                        batch_idx, 0, _path_pos, :self._input_ids.size(1)
+                    ].to(torch.bool)
+                    _path_tokens = self._input_ids[batch_idx][_path_mask]
+                    fresh_eos = bool((_path_tokens == _EOS_TOKEN_ID).any().item())
+            if bonus_eos or fresh_eos:
+                self._chain_broken[cid] = True
+                self._logger.info(
+                    "CHAIN_BREAK_EOS: client=%d, la=%d, bonus_eos=%s, fresh_eos=%s — "
+                    "subsequent fills will chain_reject",
+                    cid, la, bonus_eos, fresh_eos,
+                )
 
         return self._pipeline_bonus, last_accepted
 

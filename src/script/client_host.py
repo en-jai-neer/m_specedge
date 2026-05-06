@@ -165,6 +165,7 @@ def main(config_file: str):
                 "SPECEDGE_BITMASK", "SPECEDGE_PIPELINED", "SPECEDGE_PIPELINE_DEPTH",
                 "SPECEDGE_NO_SPEC", "SPECEDGE_MAX_ADAPTIVE_BEAM",
                 "SPECEDGE_USE_BREAK_DEPTH", "SPECEDGE_USE_JITTER_CAP",
+                "SPECEDGE_BOOT_DEPTH",
             ]:
                 val = os.environ.get(passthrough)
                 if val:
