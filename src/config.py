@@ -228,6 +228,16 @@ class SpecEdgeClientConfig(metaclass=_ConfigMeta):
             cls.router_lambda = None
         cls.router_device = os.getenv("SPECEDGE_ROUTER_DEVICE", "") or str(cls.device)
 
+        # Force a fixed routing decision and skip the actual router call.
+        # Values: "edge", "edge_thinking", "specedge", or "" (disabled).
+        # Requires SPECEDGE_ROUTER_ENABLED=True so the routed code path runs.
+        forced = os.getenv("SPECEDGE_FORCE_DECISION", "").strip().lower()
+        if forced and forced not in ("edge", "edge_thinking", "specedge"):
+            raise ValueError(
+                f"SPECEDGE_FORCE_DECISION must be one of edge/edge_thinking/specedge, got {forced!r}"
+            )
+        cls.force_decision = forced or None
+
         cls._initialized = True
 
 
@@ -314,7 +324,7 @@ class SpecEdgeBatchServerConfig(metaclass=_ConfigMeta):
         cls.max_n_beams = int(cls._from_env("SPECEDGE_MAX_N_BEAMS"))
         cls.max_budget = int(cls._from_env("SPECEDGE_MAX_BUDGET"))
         cls.num_clients = int(cls._from_env("SPECEDGE_NUM_CLIENTS"))
-        cls.cache_prefill = True #cls._from_env("SPECEDGE_CACHE_PREFILL") == "True"
+        cls.cache_prefill = cls._from_env("SPECEDGE_CACHE_PREFILL") == "True"
         try:
             cls.additional_latency_ms = int(
                 cls._from_env("SPECEDGE_ADDITIONAL_LATENCY_MS")

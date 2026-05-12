@@ -31,8 +31,10 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         # SPECEDGE_LATENCY_JITTER_DIST=normal|pareto (pareto = heavy tail with occasional spikes)
         self._latency_jitter_ms = float(os.environ.get("SPECEDGE_LATENCY_JITTER_MS", "0"))
         self._latency_jitter_dist = os.environ.get("SPECEDGE_LATENCY_JITTER_DIST", "normal")
+        self._validate_timeout_s = float(os.environ.get("SPECEDGE_VALIDATE_TIMEOUT_S", "60.0"))
         self._logger.info("Additional latency: %d ms (jitter: %.1f ms, dist: %s)",
                           self._additional_latency_ms, self._latency_jitter_ms, self._latency_jitter_dist)
+        self._logger.info("Validate response timeout: %.1f s", self._validate_timeout_s)
         self._all_sync = asyncio.Condition()
 
         self._shutdown_event = shutdown_event
@@ -172,7 +174,23 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
                     self._recv_queue.put((_tcp_seq, serialized))
                     _t5 = _time.perf_counter()
 
-                    resp_data = await asyncio.wait_for(fut, timeout=5.0)
+                    try:
+                        resp_data = await asyncio.wait_for(
+                            asyncio.shield(fut),
+                            timeout=self._validate_timeout_s,
+                        )
+                    except asyncio.TimeoutError:
+                        with self._resp_lock:
+                            self._resp_futures[client_idx].pop(_tcp_seq, None)
+                        self._logger.error(
+                            "TCP Validate timed out after %.1fs "
+                            "(client_idx=%s req_idx=%s prefill=%s)",
+                            self._validate_timeout_s,
+                            client_idx,
+                            req_idx,
+                            prefill,
+                        )
+                        raise
                     _t6 = _time.perf_counter()
 
                     if self._additional_latency_ms > 0:
@@ -223,6 +241,17 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
     async def _resp_pipe_loop(self):
         """Read responses from inference process via pipe. Blocks until data — no polling."""
         self._logger.debug("Starting response pipe loop")
+
+        def _deliver_response(fut, raw_data, client_idx, seq_id):
+            if fut.done():
+                self._logger.debug(
+                    "Dropping late response for client=%s seq_id=%s; future already done",
+                    client_idx,
+                    seq_id,
+                )
+                return
+            fut.set_result(raw_data)
+
         while True:
             try:
                 if self._shutdown_event and self._shutdown_event.is_set():
@@ -244,14 +273,24 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
                         # seq_id matching: find exact future
                         _futs = self._resp_futures[client_idx]
                         if _resp_seq_id in _futs:
-                            _futs.pop(_resp_seq_id).set_result(raw_data)
+                            _deliver_response(
+                                _futs.pop(_resp_seq_id),
+                                raw_data,
+                                client_idx,
+                                _resp_seq_id,
+                            )
                         else:
                             self._logger.error("SEQ_MISMATCH: seq_id=%d not found for client=%s, available=%s",
                                              _resp_seq_id, client_idx, list(_futs.keys())[:5])
                     elif client_idx in self._resp_futures and self._resp_futures[client_idx]:
                         # Fallback: pop any future (no seq_id)
                         _any_key = next(iter(self._resp_futures[client_idx]))
-                        self._resp_futures[client_idx].pop(_any_key).set_result(raw_data)
+                        _deliver_response(
+                            self._resp_futures[client_idx].pop(_any_key),
+                            raw_data,
+                            client_idx,
+                            _any_key,
+                        )
                     else:
                         self._logger.error("Client index %s not found in futures", client_idx)
             except EOFError:
@@ -300,7 +339,25 @@ class SpecExecBatchServer(specedge_pb2_grpc.SpecEdgeServiceServicer):
         self._recv_queue.put((_seq_id, serialized))
         _t_queued = _time.perf_counter()
 
-        resp_data = await asyncio.wait_for(fut, timeout=5.0)
+        try:
+            resp_data = await asyncio.wait_for(
+                asyncio.shield(fut),
+                timeout=self._validate_timeout_s,
+            )
+        except asyncio.TimeoutError:
+            with self._resp_lock:
+                self._resp_futures[future_key].pop(_seq_id, None)
+            self._logger.error(
+                "gRPC Validate timed out after %.1fs "
+                "(client_idx=%s req_idx=%s seq_id=%s prefill=%s speculative=%s)",
+                self._validate_timeout_s,
+                request.client_idx,
+                request.req_idx,
+                _seq_id,
+                request.prefill,
+                request.speculative,
+            )
+            raise
         _t_got_resp = _time.perf_counter()
 
         _recv_lat = self._sample_latency_s()
@@ -637,7 +694,7 @@ class InferenceController:
 
         kv_prefill_offloading: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         req_indices = list(range(len(dataset)))
-        if config.dataset.lower() in ("mmlu_pro", "math500", "gsm8k", "humaneval", "ifeval"):
+        if config.dataset.lower() in ("mmlu_pro", "math500", "gsm8k", "gsm8k_fewshot", "humaneval", "ifeval"):
             req_indices = req_indices[config.req_offset : config.req_offset + config.sample_req_cnt]
         else:
             req_indices = req_indices[config.req_offset :][:: config.sample_req_cnt]

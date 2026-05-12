@@ -94,29 +94,27 @@ class SpecExecClient:
             )
 
         self._proactive_client: Optional[SpecExecProactiveDraft] = None
+        # Proactive/pipelined bookkeeping is read on the baseline path too.
+        self._previous_proactive_draft = False
+        self._proactive_draft = False
+        self._last_proactive_depth_reduction = 0
+        self._last_actual_proactive_depth = 0
+        self._pending_speculative = None
+        self._spec_callback_result = None
+        self._pipelined_spec_verified = False
+        self._pipelined_spec_selection = b""
+
+        # Adaptive proactive sizing (EMA state shared across queries)
+        self._adaptive_proactive = config.adaptive_proactive
+        self._ema_alpha = 0.5
+        self._safety_margin = 1.0
+
         if self._proactive_type != "disabled":
             self._proactive_client = SpecExecProactiveDraft(
                 tree=self._tree,
                 engine=self._engine,
                 max_len=self._max_len,
             )
-
-            # Whether Proactive Draft was executed in the previous iter
-            self._previous_proactive_draft = False
-
-            # Whether Proactive Draft is executed in the current iter
-            self._proactive_draft = False
-            self._last_proactive_depth_reduction = 0
-            self._last_actual_proactive_depth = 0
-            self._pending_speculative = None  # pipelined: pending speculative result
-            self._spec_callback_result = None  # pipelined: callback stores (verified, sel_bytes)
-            self._pipelined_spec_verified = False
-            self._pipelined_spec_selection = b""
-
-            # Adaptive proactive sizing (EMA state shared across queries)
-            self._adaptive_proactive = config.adaptive_proactive
-            self._ema_alpha = 0.5
-            self._safety_margin = 1.0
 
         # Phase switching (edge-only AR when confident)
         self._phase_switching = config.phase_switching
@@ -152,6 +150,7 @@ class SpecExecClient:
         self._prefill_logits = None
         self._prefill_elapsed = 0.0
         self._router_elapsed = None
+        self._router_pure_elapsed = None
         self._router_score = None
         self._n_edge_only_tokens = 0
 
@@ -566,47 +565,58 @@ class SpecExecClient:
 
         _abs_log = (_time.perf_counter() - _cycle_abs_ref) * 1000
         _abs_draft_start = (_cycle_t0 - _cycle_abs_ref) * 1000
-        self._result_logger.log(
-            {
-                "client_idx": self._client_idx,
-                "req_idx": req_idx,
-                "step_idx": step_idx,
-                "draft": {
-                    "forward": draft_stats["forward_t"],
-                    "end_to_end": draft_t_elapsed,
-                },
-                "target": {
-                    "client_preprocess": target_stats["preprocess_t"],
-                    "client_wait": target_stats["wait_t"],
-                    "client_postprocess": target_stats["postprocess_t"],
-                    "proactive_draft": target_stats["proactive_draft_t"],
-                    "end_to_end": target_t.elapsed,
-                    "prefill": target_stats["prefill"],
-                    "proactive": target_stats["proactive"],
-                    "prev_proactive": target_stats["previous_proactive"],
-                    "proactive_depth_reduction": target_stats["proactive_depth_reduction"],
-                    "proactive_actual_depth": target_stats["proactive_actual_depth"],
-                    "proactive_time_budget": target_stats["proactive_time_budget"],
-                    "ema_server_rtt": target_stats["ema_server_rtt"],
-                    "ema_accept_rate": SpecExecClient._shared_ema_accept_rate,
-                    "ema_draft_time": SpecExecClient._shared_ema_draft_time,
-                    "ema_edge_fwd_cost": SpecExecClient._shared_ema_edge_fwd_cost,
-                    "server_e2e_ms": target_stats["server_e2e_ms"],
-                    "draft_softmax": self._last_draft_softmax,
-                    "draft_entropy": self._last_draft_entropy,
-                    "draft_margin": self._last_draft_margin,
-                    "draft_std": self._last_draft_std,
-                    "draft_softmax_cumul": (self._cumul_draft_softmax_sum / self._cumul_draft_softmax_cnt
-                                            if self._cumul_draft_softmax_cnt > 0 else 0.0),
-                    "phase": "B",
-                    "abs_draft_start": _abs_draft_start,
-                    "abs_before_verify": _abs_before_verify,
-                    "abs_after_verify": _abs_after_verify,
-                    "abs_log": _abs_log,
-                },
-                "num_accepted_tokens": target_stats["num_accepted_tokens"],
-            }
-        )
+        _log_entry = {
+            "client_idx": self._client_idx,
+            "req_idx": req_idx,
+            "step_idx": step_idx,
+            "draft": {
+                "forward": draft_stats["forward_t"],
+                "end_to_end": draft_t_elapsed,
+            },
+            "target": {
+                "client_preprocess": target_stats["preprocess_t"],
+                "client_wait": target_stats["wait_t"],
+                "client_postprocess": target_stats["postprocess_t"],
+                "proactive_draft": target_stats["proactive_draft_t"],
+                "end_to_end": target_t.elapsed,
+                "prefill": target_stats["prefill"],
+                "proactive": target_stats["proactive"],
+                "prev_proactive": target_stats["previous_proactive"],
+                "proactive_depth_reduction": target_stats["proactive_depth_reduction"],
+                "proactive_actual_depth": target_stats["proactive_actual_depth"],
+                "proactive_time_budget": target_stats["proactive_time_budget"],
+                "ema_server_rtt": target_stats["ema_server_rtt"],
+                "ema_accept_rate": SpecExecClient._shared_ema_accept_rate,
+                "ema_draft_time": SpecExecClient._shared_ema_draft_time,
+                "ema_edge_fwd_cost": SpecExecClient._shared_ema_edge_fwd_cost,
+                "server_e2e_ms": target_stats["server_e2e_ms"],
+                "draft_softmax": self._last_draft_softmax,
+                "draft_entropy": self._last_draft_entropy,
+                "draft_margin": self._last_draft_margin,
+                "draft_std": self._last_draft_std,
+                "draft_softmax_cumul": (self._cumul_draft_softmax_sum / self._cumul_draft_softmax_cnt
+                                        if self._cumul_draft_softmax_cnt > 0 else 0.0),
+                "phase": "B",
+                "abs_draft_start": _abs_draft_start,
+                "abs_before_verify": _abs_before_verify,
+                "abs_after_verify": _abs_after_verify,
+                "abs_log": _abs_log,
+            },
+            "num_accepted_tokens": target_stats["num_accepted_tokens"],
+        }
+        if prefill:
+            # Populate prefill metadata on the step_idx==0 row so the metric's
+            # prefill-throughput aggregation (which filters step_idx==0) has
+            # `prompt_tokens` and `prefill_time` to read. `_prefill_elapsed`
+            # is 0 in the non-routed path (prefill cost is folded into this
+            # cycle's draft+target end_to_end) and non-zero in the routed
+            # path (set by `do_prefill`).
+            _log_entry["prefill_time"] = self._prefill_elapsed
+            _log_entry["router_time"] = self._router_elapsed
+            _log_entry["router_pure_time"] = self._router_pure_elapsed
+            _log_entry["prompt_tokens"] = int(self._num_original_tokens)
+            _log_entry["routing_mode"] = "spec_edge"
+        self._result_logger.log(_log_entry)
 
         return fresh_token_ids
 
@@ -842,23 +852,26 @@ class SpecExecClient:
             candidate_indices, _ = candidate_indices.sort()
 
         if warmup:
-            prefill_input_indices = torch.arange(
-                candidate_indices.min().item(), device=self._device
-            )
-            prefill_input_ids = self._tree.tokens[prefill_input_indices].unsqueeze(0)
-            prefill_position_ids = self._tree.positions[
-                prefill_input_indices
-            ].unsqueeze(0)
-            prefill_cache_seq_indices = prefill_input_indices
-            prefill_attention_mask = self._tree.amask[..., prefill_input_indices, :]
+            if not self._prefill_done:
+                prefill_input_indices = torch.arange(
+                    candidate_indices.min().item(), device=self._device
+                )
+                prefill_input_ids = self._tree.tokens[prefill_input_indices].unsqueeze(0)
+                prefill_position_ids = self._tree.positions[
+                    prefill_input_indices
+                ].unsqueeze(0)
+                prefill_cache_seq_indices = prefill_input_indices
+                prefill_attention_mask = self._tree.amask[..., prefill_input_indices, :]
 
-            self._engine.prefill(
-                input_ids=prefill_input_ids,
-                position_ids=prefill_position_ids,
-                batch_idx=0,
-                cache_seq_indices=prefill_cache_seq_indices,
-                attention_mask=prefill_attention_mask,
-            )
+                self._engine.prefill(
+                    input_ids=prefill_input_ids,
+                    position_ids=prefill_position_ids,
+                    batch_idx=0,
+                    cache_seq_indices=prefill_cache_seq_indices,
+                    attention_mask=prefill_attention_mask,
+                )
+            else:
+                self._logger.debug("Skipping prefill (already done via do_prefill)")
 
         input_indices = candidate_indices
 
@@ -1164,6 +1177,10 @@ class SpecExecClient:
             proactive_draft_t = 0.0
             actual_proactive_depth = 0
             avg_forward_cost = None
+            root_leaf_idx = None
+            root_token_id = None
+            proactive_tree_prefix_len = 0
+            proactive_tree_end = 0
             if self._proactive_client is not None:
                 with util.Timing(device=self._device, mode="sync") as _pro_t:
                     (
@@ -2858,9 +2875,15 @@ class SpecExecClient:
             "Draft prefill complete (%.1f ms)", self._prefill_elapsed
         )
 
-    def set_router_result(self, elapsed_ms: float, score=None):
-        """Record router latency + (optional) score for logging."""
+    def set_router_result(self, elapsed_ms: float, score=None, pure_router_ms: float | None = None):
+        """Record router latency + (optional) score for logging.
+
+        `elapsed_ms` is the wall time of the prefill+router block (max of
+        the two when they overlap, sum when they serialize on the GPU).
+        `pure_router_ms` is the wall time of the router.route() call alone,
+        or None/0.0 when no router actually ran (forced-decision mode)."""
         self._router_elapsed = elapsed_ms
+        self._router_pure_elapsed = pure_router_ms
         self._router_score = score
 
     @torch.inference_mode()
@@ -3063,6 +3086,7 @@ class SpecExecClient:
             "routing_mode": "edge_only",
             "prefill_time": self._prefill_elapsed,
             "router_time": self._router_elapsed,
+            "router_pure_time": self._router_pure_elapsed,
             "prompt_tokens": int(self._num_original_tokens),
             "edge_only": {
                 "n_generated": n_generated,
@@ -3091,12 +3115,11 @@ class SpecExecClient:
     async def generate_with_router(self, req_idx: int):
         """Speculative-decoding entry point for router-routed requests.
 
-        ``do_prefill`` + (optional) ``extend_prefix`` ran during the router
-        overlap, but the existing speculative ``generate()`` performs its own
-        prefill warmup. To avoid duplicating engine state we reset the
-        engine + tree against the (possibly suffix-extended) prefix tokens
-        and call the unmodified ``generate()`` path."""
-        self._engine.reset()
+        ``do_prefill`` + (optional) ``extend_prefix`` populated the engine's
+        KV cache and ``_prefill_logits`` for the (possibly suffix-extended)
+        prefix. We rebuild the tree to match the final prefix tokens but
+        preserve engine state and ``_prefill_done`` so generate()'s warmup
+        path skips the redundant edge prefill (see _process_candidates)."""
         self._tree = Tree(
             prefix_tokens=self._prefix_tokens,
             device=self._device,
@@ -3104,8 +3127,6 @@ class SpecExecClient:
             max_len=self._engine.max_len,
         )
         self._num_original_tokens = self._prefix_tokens.numel()
-        self._prefill_done = False
-        self._prefill_logits = None
         if self._proactive_client is not None:
             self._proactive_client._tree = self._tree
         await self.generate(req_idx)

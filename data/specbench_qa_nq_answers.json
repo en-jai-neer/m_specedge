@@ -1,0 +1,392 @@
+{
+  "326": {
+    "question": "who decides the number of judges in the high court",
+    "answers": [
+      "the President of India"
+    ],
+    "from_split": "validation"
+  },
+  "396": {
+    "question": "when did united states enter world war i",
+    "answers": [
+      "April 1917"
+    ],
+    "from_split": "validation"
+  },
+  "366": {
+    "question": "where can you find dna in the body",
+    "answers": [
+      "inside the cell nucleus",
+      "in organelles, such as mitochondria or chloroplasts",
+      "chromosomes in a cell"
+    ],
+    "from_split": "validation"
+  },
+  "391": {
+    "question": "where was uncle tom's cabin first published",
+    "answers": [
+      "in The National Era, an abolitionist periodical, starting with the June 5, 1851, issue",
+      "The National Era",
+      "The National Era, an abolitionist periodical"
+    ],
+    "from_split": "validation"
+  },
+  "395": {
+    "question": "when do the walking dead comics come out",
+    "answers": [
+      "October 2003 \u2013 present",
+      "2003"
+    ],
+    "from_split": "validation"
+  },
+  "344": {
+    "question": "who lives in the blue house in balamory",
+    "answers": [
+      "Edie McCredie"
+    ],
+    "from_split": "validation"
+  },
+  "335": {
+    "question": "when is the state of the union televised",
+    "answers": [
+      "in the evening, after 9pm ET (UTC-5)"
+    ],
+    "from_split": "validation"
+  },
+  "333": {
+    "question": "who was the first baseball player to be featured on a postage stamp",
+    "answers": [
+      "Jackie Robinson"
+    ],
+    "from_split": "validation"
+  },
+  "325": {
+    "question": "when was the movie cool hand luke made",
+    "answers": [
+      "1967"
+    ],
+    "from_split": "validation"
+  },
+  "346": {
+    "question": "who wrote somewhere there's a place for us",
+    "answers": [
+      "Leonard Bernstein",
+      "Stephen Sondheim",
+      "The music is composed by Leonard Bernstein",
+      "lyrics by Stephen Sondheim"
+    ],
+    "from_split": "validation"
+  },
+  "389": {
+    "question": "how many episodes are in season 7 of pretty little liars",
+    "answers": [
+      "20"
+    ],
+    "from_split": "validation"
+  },
+  "349": {
+    "question": "where is the hotel used in the movie the shining",
+    "answers": [
+      "the Timberline Lodge on the slopes of Mt. Hood in Oregon",
+      "The Stanley Hotel"
+    ],
+    "from_split": "validation"
+  },
+  "371": {
+    "question": "who is the coach of university of kentucky basketball",
+    "answers": [
+      "John Vincent Calipari",
+      "John Calipari"
+    ],
+    "from_split": "validation"
+  },
+  "351": {
+    "question": "who sings i'll sleep when i'm dead",
+    "answers": [
+      "Warren Zevon",
+      "Bon Jovi"
+    ],
+    "from_split": "validation"
+  },
+  "382": {
+    "question": "what is the population of fayetteville north carolina",
+    "answers": [
+      "204,408 in 2013"
+    ],
+    "from_split": "validation"
+  },
+  "375": {
+    "question": "what is the meaning of cc and bcc",
+    "answers": [
+      "Carbon copy to secondary recipients",
+      "Blind carbon copy to tertiary recipients who receive the message",
+      "Carbon copy",
+      "Blind carbon copy"
+    ],
+    "from_split": "validation"
+  },
+  "378": {
+    "question": "where does the last name hidalgo come from",
+    "answers": [
+      "Spanish"
+    ],
+    "from_split": "validation"
+  },
+  "364": {
+    "question": "who has the most conference championships in college basketball",
+    "answers": [
+      "Kansas"
+    ],
+    "from_split": "validation"
+  },
+  "322": {
+    "question": "where was the 2015 rugby union world cup held",
+    "answers": [
+      "England",
+      "Wales"
+    ],
+    "from_split": "validation"
+  },
+  "324": {
+    "question": "what kind of bird is in the lion king",
+    "answers": [
+      "a red-billed hornbill",
+      "red-billed hornbill"
+    ],
+    "from_split": "validation"
+  },
+  "377": {
+    "question": "who wrote the song after you've gone",
+    "answers": [
+      "composed by Turner Layton",
+      "lyrics by Henry Creamer",
+      "Turner Layton",
+      "Henry Creamer",
+      "composed by Turner Layton with lyrics by Henry Creamer."
+    ],
+    "from_split": "validation"
+  },
+  "336": {
+    "question": "who wrote i can feel at home in this world anymore",
+    "answers": [
+      "Macon Blair"
+    ],
+    "from_split": "validation"
+  },
+  "363": {
+    "question": "when does season 8 of hawaii five o premiere",
+    "answers": [
+      "September 29, 2017"
+    ],
+    "from_split": "validation"
+  },
+  "356": {
+    "question": "who sings good night on the beatles white album",
+    "answers": [
+      "Ringo Starr"
+    ],
+    "from_split": "validation"
+  },
+  "348": {
+    "question": "who owns the golden nugget casino in atlantic city",
+    "answers": [
+      "Landry's, Inc."
+    ],
+    "from_split": "validation"
+  },
+  "328": {
+    "question": "where is apennines mountains located on a map",
+    "answers": [
+      "along the length of peninsular Italy"
+    ],
+    "from_split": "validation"
+  },
+  "376": {
+    "question": "where is the meridian that is opposite the prime meridian located",
+    "answers": [
+      "antimeridian",
+      "the 180th meridian"
+    ],
+    "from_split": "validation"
+  },
+  "338": {
+    "question": "name of the last part of harry potter",
+    "answers": [
+      "Harry Potter and the Deathly Hallows \u2013 Part 2",
+      "Harry Potter and the Deathly Hallows"
+    ],
+    "from_split": "validation"
+  },
+  "330": {
+    "question": "where did the tradition of the pinata come from",
+    "answers": [
+      "treats"
+    ],
+    "from_split": "validation"
+  },
+  "379": {
+    "question": "who were the three elves who got rings",
+    "answers": [
+      "Gil-galad",
+      "C\u00edrdan",
+      "Galadriel"
+    ],
+    "from_split": "validation"
+  },
+  "353": {
+    "question": "who plays the characters in yo gabba gabba",
+    "answers": [
+      "DJ Lance Rock",
+      "Muno",
+      "Foofa",
+      "Brobee",
+      "Toodee",
+      "Plex",
+      "Gooble",
+      "DJ Lance Rock \u2013 (Portrayed by Lance Robertson U.S., voice dubbed by Ortis Deley in the UK)",
+      "Muno \u2013 (Voiced by Adam Deibert U.S., Bob Golding UK)",
+      "Foofa \u2013 (Voiced by Emma Jacobs-Briggs U.S., Teresa Gallagher UK)",
+      "Brobee \u2013 (Voiced by Amos Watene U.S., Simon Feilder UK)"
+    ],
+    "from_split": "validation"
+  },
+  "384": {
+    "question": "who was the last nba player to get drafted out of high school",
+    "answers": [
+      "Thon Maker"
+    ],
+    "from_split": "validation"
+  },
+  "361": {
+    "question": "the mughal garden of rashtrapati bhavan is modelled on which garden",
+    "answers": [
+      "charbagh",
+      "the Persian gardens"
+    ],
+    "from_split": "validation"
+  },
+  "354": {
+    "question": "when does lana and clark get back together",
+    "answers": [
+      "the season seven episode \"Fierce\""
+    ],
+    "from_split": "validation"
+  },
+  "367": {
+    "question": "the old man and the sea page count",
+    "answers": [
+      "127"
+    ],
+    "from_split": "validation"
+  },
+  "362": {
+    "question": "what is the name for the ch3coo- ion",
+    "answers": [
+      "hydrogen acetate (called acetic acid)",
+      "polyatomic anion"
+    ],
+    "from_split": "validation"
+  },
+  "359": {
+    "question": "who wrote the theme song for the winter olympics",
+    "answers": [
+      "Leo Arnaud"
+    ],
+    "from_split": "validation"
+  },
+  "386": {
+    "question": "what hangs from the trees in the bayou",
+    "answers": [
+      "Spanish moss"
+    ],
+    "from_split": "validation"
+  },
+  "381": {
+    "question": "where is the snooker world open currently held",
+    "answers": [
+      "in Haikou on the Hainan Island",
+      "Hainan International Exhibition Center",
+      "Haikou"
+    ],
+    "from_split": "validation"
+  },
+  "329": {
+    "question": "which way does the earth orbit the sun",
+    "answers": [
+      "counterclockwise",
+      "counterclockwise direction"
+    ],
+    "from_split": "validation"
+  },
+  "388": {
+    "question": "which is the site of the light dependent reactions of photosynthesis",
+    "answers": [
+      "the thylakoid membranes",
+      "thylakoid membranes"
+    ],
+    "from_split": "validation"
+  },
+  "358": {
+    "question": "who designed the earth day flag in 1969",
+    "answers": [
+      "John McConnell"
+    ],
+    "from_split": "validation"
+  },
+  "321": {
+    "question": "who played anna in once upon a time",
+    "answers": [
+      "Elizabeth Dean Lail"
+    ],
+    "from_split": "validation"
+  },
+  "339": {
+    "question": "who has won the 2018 formula one australia grand prix tournament",
+    "answers": [
+      "Sebastian Vettel",
+      "Ferrari driver Sebastian Vettel"
+    ],
+    "from_split": "validation"
+  },
+  "342": {
+    "question": "when was the suite life of zack and cody made",
+    "answers": [
+      "March 18, 2005",
+      "September 1, 2008",
+      "March 18, 2005 (2005-03-18) \u2013 September 1, 2008",
+      "2005"
+    ],
+    "from_split": "validation"
+  },
+  "365": {
+    "question": "what are the titles of a board of directors",
+    "answers": [
+      "whatever title is specified in the bylaws or articles of association"
+    ],
+    "from_split": "validation"
+  },
+  "369": {
+    "question": "where is salamis in ancient greece on a map",
+    "answers": [
+      "in the Saronic Gulf, about 1 nautical mile (2 km) off-coast from Piraeus and about 16 kilometres (10 miles) west of Athens",
+      "about 1 nautical mile (2 km) off-coast from Piraeus and about 16 kilometres (10 miles) west of Athens",
+      "1 nautical mile (2 km) off-coast from Piraeus and about 16 kilometres (10 miles) west of Athens"
+    ],
+    "from_split": "validation"
+  },
+  "347": {
+    "question": "where does the song 10 green bottles come from",
+    "answers": [
+      "United Kingdom"
+    ],
+    "from_split": "validation"
+  },
+  "390": {
+    "question": "who dies in transformers revenge of the fallen",
+    "answers": [
+      "Ravage and the Decepticon Rampage",
+      "Jetfire"
+    ],
+    "from_split": "validation"
+  }
+}

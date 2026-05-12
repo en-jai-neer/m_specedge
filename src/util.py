@@ -260,7 +260,7 @@ def load_dataset(
     dataset_name = f"{name.lower()}_prompts"
 
     try:
-        if dataset_name in ("specbench_prompts", "mtbench_prompts"):
+        if dataset_name in ("specbench_prompts", "mtbench_prompts", "sprout_prompts"):
             if model_name is None:
                 raise ValueError("Model name is required for this dataset.")
 
@@ -281,6 +281,21 @@ def load_dataset(
                                 add_generation_prompt=True,
                             )
                             questions.append(conv)
+            elif dataset_name == "sprout_prompts":
+                file_path = f"data/{dataset_name}.jsonl"
+                with open(file_path, "r") as question_file:
+                    for line in question_file:
+                        if not line.strip():
+                            continue
+                        raw_question = json.loads(line)
+                        chat = [{"role": "user", "content": raw_question["prompt"]}]
+                        conv = _tokenizer.apply_chat_template(
+                            chat,
+                            tokenize=False,
+                            enable_thinking=reasoning,
+                            add_generation_prompt=True,
+                        )
+                        questions.append(conv)
             else:  # mtbench
                 file_path = f"data/{dataset_name}.json"
                 with open(file_path, "r") as f:
@@ -302,7 +317,7 @@ def load_dataset(
             return questions
 
         # Benchmark datasets
-        if name.lower() in ("mmlu_pro", "math500", "gsm8k", "humaneval", "ifeval", "aime24", "aime25", "gpqa_diamond"):
+        if name.lower() in ("mmlu_pro", "math500", "gsm8k", "gsm8k_fewshot", "humaneval", "ifeval", "aime24", "aime25", "gpqa_diamond"):
             return _load_benchmark_dataset(name.lower(), model_name, reasoning)
 
         file_path = f"data/{dataset_name}.json"
@@ -383,6 +398,23 @@ def _load_benchmark_dataset(
             )
             questions.append(_format_prompt(prompt, _tokenizer, reasoning))
             BENCHMARK_ANSWERS[i] = {
+                "type": "gsm8k",
+                "answer": ground_truth,
+            }
+
+    elif name == "gsm8k_fewshot":
+        # 8-shot CoT prompts (data/gsm8k_prompts.json), paired with HF answers by index.
+        with open("data/gsm8k_prompts.json") as f:
+            fewshot_entries = json.load(f)
+        ds = hf_load_dataset("openai/gsm8k", "main", split="test")
+        ds_list = list(ds)
+        for entry in fewshot_entries:
+            idx, prompt_text = entry[0], entry[1]
+            answer_text = ds_list[idx]["answer"]
+            gt_match = _re.search(r"####\s*(.+)", answer_text)
+            ground_truth = gt_match.group(1).strip().replace(",", "") if gt_match else answer_text.strip()
+            questions.append(_format_prompt(prompt_text, _tokenizer, reasoning))
+            BENCHMARK_ANSWERS[idx] = {
                 "type": "gsm8k",
                 "answer": ground_truth,
             }

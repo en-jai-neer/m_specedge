@@ -105,6 +105,7 @@ def main(config_file: str):
     router_meta = router_cfg.get("meta", "") or ""
     router_lambda = router_cfg.get("lambda", None)
     router_device = router_cfg.get("device", "") or ""
+    router_force_decision = router_cfg.get("force_decision", "") or ""
 
     # node configuration
     nodes = config["node"]
@@ -168,6 +169,7 @@ def main(config_file: str):
                 "SPECEDGE_ROUTER_META": router_meta,
                 "SPECEDGE_ROUTER_LAMBDA": "" if router_lambda is None else str(router_lambda),
                 "SPECEDGE_ROUTER_DEVICE": router_device,
+                "SPECEDGE_FORCE_DECISION": router_force_decision,
             }
 
             # Forward optional env vars if set in parent process
@@ -176,7 +178,7 @@ def main(config_file: str):
                 "SPECEDGE_BITMASK", "SPECEDGE_PIPELINED", "SPECEDGE_PIPELINE_DEPTH",
                 "SPECEDGE_NO_SPEC", "SPECEDGE_MAX_ADAPTIVE_BEAM",
                 "SPECEDGE_USE_BREAK_DEPTH", "SPECEDGE_USE_JITTER_CAP",
-                "SPECEDGE_BOOT_DEPTH",
+                "SPECEDGE_BOOT_DEPTH", "SPECEDGE_FORCE_DECISION",
             ]:
                 val = os.environ.get(passthrough)
                 if val:

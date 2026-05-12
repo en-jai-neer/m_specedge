@@ -55,25 +55,31 @@ async def main():
 
     router = None
     if config.router_enabled:
-        from specedge.router import CarrotQwenRouter
+        if config.force_decision:
+            logger.info(
+                "SPECEDGE_FORCE_DECISION=%s set; skipping router load",
+                config.force_decision,
+            )
+        else:
+            from specedge.router import CarrotQwenRouter
 
-        if not config.router_meta:
-            raise ValueError("SPECEDGE_ROUTER_ENABLED=True but SPECEDGE_ROUTER_META is empty")
-        meta_path = Path(config.router_meta)
-        ckpt_dir = meta_path.parent if meta_path.is_file() else meta_path
-        logger.info("Loading CARROT router from %s on %s", ckpt_dir, config.router_device)
-        router = CarrotQwenRouter(
-            checkpoint_dir=str(ckpt_dir),
-            lambda_override=config.router_lambda,
-            device=config.router_device,
-        )
+            if not config.router_meta:
+                raise ValueError("SPECEDGE_ROUTER_ENABLED=True but SPECEDGE_ROUTER_META is empty")
+            meta_path = Path(config.router_meta)
+            ckpt_dir = meta_path.parent if meta_path.is_file() else meta_path
+            logger.info("Loading CARROT router from %s on %s", ckpt_dir, config.router_device)
+            router = CarrotQwenRouter(
+                checkpoint_dir=str(ckpt_dir),
+                lambda_override=config.router_lambda,
+                device=config.router_device,
+            )
 
     max_req_num = (
         len(dataset) if config.max_request_num == -1 else config.max_request_num
     )
 
     req_indices = list(range(len(dataset)))
-    if config.dataset.lower() in ("mmlu_pro", "math500", "gsm8k", "humaneval", "ifeval"):
+    if config.dataset.lower() in ("mmlu_pro", "math500", "gsm8k", "gsm8k_fewshot", "humaneval", "ifeval"):
         req_indices = req_indices[config.req_offset : config.req_offset + config.sample_req_cnt]
     else:
         req_indices = req_indices[config.req_offset : max_req_num][:: config.sample_req_cnt]
@@ -134,13 +140,23 @@ async def generate_routed(engine, tokenizer, router, req_idx: int, prompt: str):
     )
 
     t0 = time.perf_counter()
-    router_task = asyncio.ensure_future(
-        asyncio.to_thread(router.route, prompt)
-    )
-    await asyncio.to_thread(client.do_prefill)
-    decision = await router_task
+    pure_router_ms = 0.0
+    if config.force_decision:
+        await asyncio.to_thread(client.do_prefill)
+        decision = config.force_decision
+    else:
+        async def _timed_route():
+            nonlocal pure_router_ms
+            r_t0 = time.perf_counter()
+            res = await asyncio.to_thread(router.route, prompt)
+            pure_router_ms = (time.perf_counter() - r_t0) * 1000.0
+            return res
+
+        router_task = asyncio.ensure_future(_timed_route())
+        await asyncio.to_thread(client.do_prefill)
+        decision = await router_task
     router_elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    client.set_router_result(router_elapsed_ms, score=None)
+    client.set_router_result(router_elapsed_ms, score=None, pure_router_ms=pure_router_ms)
     log.get_logger().info(
         "Router decision req_idx=%d: %s (%.1f ms)",
         req_idx, decision, router_elapsed_ms,

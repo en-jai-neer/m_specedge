@@ -51,6 +51,46 @@ def load_gpu_summary(data_folder_path: Path) -> dict | None:
     }
 
 
+def load_router_decisions(data_folder_path: Path) -> dict | None:
+    """
+    Parse client_*.log for "Router decision" lines emitted by client.py and
+    return per-category counts. Returns None if no decisions are found
+    (e.g. router was disabled for the run).
+    """
+    import re
+
+    pattern = re.compile(r"Router decision req_idx=(\d+):\s*(\S+)")
+    counts = {"edge_thinking": 0, "edge": 0, "specedge": 0}
+    other: dict[str, int] = {}
+    req_to_decision: dict[int, str] = {}
+    total = 0
+
+    for log_path in sorted(data_folder_path.glob("client_*.log")):
+        try:
+            text = log_path.read_text(errors="ignore")
+        except OSError:
+            continue
+        for m in pattern.finditer(text):
+            req_idx = int(m.group(1))
+            decision = m.group(2)
+            total += 1
+            req_to_decision[req_idx] = decision
+            if decision in counts:
+                counts[decision] += 1
+            else:
+                other[decision] = other.get(decision, 0) + 1
+
+    if total == 0:
+        return None
+
+    return {
+        "counts": counts,
+        "other": other,
+        "total": total,
+        "req_to_decision": req_to_decision,
+    }
+
+
 def _backfill_prompt_tokens_from_generations(
     client_raw_data: list, data_folder_path: Path
 ) -> None:
@@ -184,6 +224,8 @@ def load_data(data_folder_path: Path):
 
         row.setdefault("prefill_time", 0.0)
         row.setdefault("router_time", 0.0)
+        if row.get("router_pure_time") is None:
+            row["router_pure_time"] = 0.0
         row.setdefault("step_idx", -1)
         row.setdefault("num_accepted_tokens", 0)
         row.setdefault("prompt_tokens", 0)
@@ -237,7 +279,12 @@ def load_data(data_folder_path: Path):
     return client_df, server_df
 
 
-def overall_analysis(server_df: pl.DataFrame, client_df: pl.DataFrame, subset: str):
+def overall_analysis(
+    server_df: pl.DataFrame,
+    client_df: pl.DataFrame,
+    subset: str,
+    req_to_decision: dict[int, str] | None = None,
+):
     if len(server_df) > 0:
         server_start_time = datetime.fromisoformat(
             server_df.select(pl.first("timestamp")).item()
@@ -252,6 +299,26 @@ def overall_analysis(server_df: pl.DataFrame, client_df: pl.DataFrame, subset: s
         server_end_time = datetime.fromisoformat(
             client_df.select(pl.max("timestamp")).item()
         )
+
+    # Tag each row with router decision: specedge / edge / edge_thinking.
+    # spec_edge routing_mode is always "specedge". edge_only rows are looked up
+    # in req_to_decision (from log); default to "edge" if absent.
+    if req_to_decision:
+        decision_map = pl.DataFrame({
+            "req_idx": list(req_to_decision.keys()),
+            "_decision_log": list(req_to_decision.values()),
+        })
+        client_df = client_df.join(decision_map, on="req_idx", how="left")
+    else:
+        client_df = client_df.with_columns(
+            pl.lit(None, dtype=pl.Utf8).alias("_decision_log")
+        )
+    client_df = client_df.with_columns(
+        pl.when(pl.col("routing_mode") == "spec_edge")
+        .then(pl.lit("specedge"))
+        .otherwise(pl.col("_decision_log").fill_null("edge"))
+        .alias("decision")
+    )
 
     match subset:
         case "multi_turn":
@@ -323,6 +390,7 @@ def overall_analysis(server_df: pl.DataFrame, client_df: pl.DataFrame, subset: s
     eo_df = client_df.filter(pl.col("routing_mode") == "edge_only")
     if len(eo_df) > 0:
         eo_router = eo_df.get_column("router_time")
+        eo_router_pure = eo_df.get_column("router_pure_time")
         eo_prefill = eo_df.get_column("prefill_time")
         eo_ttft_series = eo_df.select(
             (pl.max_horizontal("prefill_time", "router_time")).alias("v")
@@ -330,19 +398,26 @@ def overall_analysis(server_df: pl.DataFrame, client_df: pl.DataFrame, subset: s
         eo_overall_ttft_series = eo_df.select(
             (pl.max_horizontal("prefill_time", "router_time")).alias("v")
         ).drop_nulls().get_column("v")
+        # Serial TTFT = pure router time + pure prefill time (pessimistic
+        # bound, assumes the two run sequentially on the same GPU).
+        eo_overall_ttft_serial_series = eo_df.select(
+            (pl.col("router_pure_time") + pl.col("prefill_time")).alias("v")
+        ).drop_nulls().get_column("v")
         eo_itl_series = eo_df.select(
             pl.col("edge_only.forward_times").list.explode().alias("v")
         ).drop_nulls().get_column("v")
     else:
         _empty = pl.Series("v", [], dtype=pl.Float64)
-        eo_router = eo_prefill = eo_ttft_series = _empty
-        eo_overall_ttft_series = eo_itl_series = _empty
+        eo_router = eo_router_pure = eo_prefill = eo_ttft_series = _empty
+        eo_overall_ttft_series = eo_overall_ttft_serial_series = _empty
+        eo_itl_series = _empty
 
     # --- SpecEdge specific metrics ---
     se_df = client_df.filter(pl.col("routing_mode") == "spec_edge")
     se_prefill_step = se_df.filter(pl.col("step_idx") == 0)
     if len(se_prefill_step) > 0:
         se_router = se_prefill_step.get_column("router_time")
+        se_router_pure = se_prefill_step.get_column("router_pure_time")
         se_prefill_col = se_prefill_step.get_column("prefill_time")
         se_draft_ttft_series = se_prefill_step.select(
             (pl.max_horizontal("prefill_time", "router_time") + pl.col("draft.end_to_end")).alias("v")
@@ -351,12 +426,62 @@ def overall_analysis(server_df: pl.DataFrame, client_df: pl.DataFrame, subset: s
             (pl.max_horizontal("prefill_time", "router_time")
              + pl.col("draft.end_to_end") + pl.col("target.end_to_end")).alias("v")
         ).drop_nulls().get_column("v")
+        se_overall_ttft_serial_series = se_df.filter(pl.col("target.prefill") != 0).select(
+            (pl.col("router_pure_time") + pl.col("prefill_time")
+             + pl.col("draft.end_to_end") + pl.col("target.end_to_end")).alias("v")
+        ).drop_nulls().get_column("v")
     else:
         _empty = pl.Series("v", [], dtype=pl.Float64)
-        se_router = se_prefill_col = se_draft_ttft_series = _empty
-        se_overall_ttft_series = _empty
+        se_router = se_router_pure = se_prefill_col = se_draft_ttft_series = _empty
+        se_overall_ttft_series = se_overall_ttft_serial_series = _empty
 
     mean_itl = float(non_prefill_latencies.mean() or 0.0)
+
+    # --- Per-decision prefill / decode throughput (tokens/s) ---
+    def _throughput_for(decision: str) -> dict:
+        cdf = client_df.filter(pl.col("decision") == decision)
+        if len(cdf) == 0:
+            return {"prefill": 0.0, "decode": 0.0,
+                    "prefill_tokens": 0, "decode_tokens": 0,
+                    "prefill_time_s": 0.0, "decode_time_s": 0.0}
+
+        if decision == "specedge":
+            pf = cdf.filter(pl.col("step_idx") == 0)
+            dec = cdf.filter(pl.col("step_idx") != 0)
+            pf_tokens = pf.select("prompt_tokens").sum().item() or 0.0
+            pf_time_ms = pf.select(
+                pl.max_horizontal("prefill_time", "router_time")
+                + pl.col("draft.end_to_end")
+                + pl.col("target.end_to_end")
+            ).sum().item() or 0.0
+            dec_tokens = dec.select("num_accepted_tokens").sum().item() or 0.0
+            dec_time_ms = dec.select(
+                pl.col("draft.end_to_end") + pl.col("target.end_to_end")
+            ).sum().item() or 0.0
+        else:  # edge / edge_thinking — edge_only routing
+            pf_tokens = cdf.select("prompt_tokens").sum().item() or 0.0
+            pf_time_ms = cdf.select(
+                pl.max_horizontal("prefill_time", "router_time")
+            ).sum().item() or 0.0
+            dec_tokens = cdf.select("edge_only.n_generated").sum().item() or 0.0
+            dec_time_ms = cdf.select(
+                pl.col("edge_only.forward_times").list.sum()
+            ).sum().item() or 0.0
+
+        return {
+            "prefill": pf_tokens / max(1e-9, pf_time_ms / 1000.0),
+            "decode": dec_tokens / max(1e-9, dec_time_ms / 1000.0),
+            "prefill_tokens": int(pf_tokens),
+            "decode_tokens": int(dec_tokens),
+            "prefill_time_s": pf_time_ms / 1000.0,
+            "decode_time_s": dec_time_ms / 1000.0,
+        }
+
+    throughput_by_decision = {
+        "edge": _throughput_for("edge"),
+        "edge_thinking": _throughput_for("edge_thinking"),
+        "specedge": _throughput_for("specedge"),
+    }
 
     return {
         "draft": {
@@ -491,16 +616,20 @@ def overall_analysis(server_df: pl.DataFrame, client_df: pl.DataFrame, subset: s
         },
         "edge_only": {
             "router_time": _safe_mean_std(eo_router),
+            "router_pure_time": _safe_mean_std(eo_router_pure),
             "prefill_time": _safe_mean_std(eo_prefill),
             "ttft": _safe_mean_std(eo_ttft_series),
             "overall_ttft": _safe_mean_std(eo_overall_ttft_series),
+            "overall_ttft_serial": _safe_mean_std(eo_overall_ttft_serial_series),
             "itl": _safe_mean_std(eo_itl_series),
         },
         "spec_edge": {
             "router_time": _safe_mean_std(se_router),
+            "router_pure_time": _safe_mean_std(se_router_pure),
             "prefill_time": _safe_mean_std(se_prefill_col),
             "draft_ttft": _safe_mean_std(se_draft_ttft_series),
             "overall_ttft": _safe_mean_std(se_overall_ttft_series),
+            "overall_ttft_serial": _safe_mean_std(se_overall_ttft_serial_series),
             "overall_prefill": _safe_mean_std(se_overall_ttft_series),
             "overall_non_prefill": _safe_mean_std(se_req_itl) if 'se_req_itl' in locals() else (0.0, 0.0),
             "overall_proactive": (
@@ -608,6 +737,7 @@ def overall_analysis(server_df: pl.DataFrame, client_df: pl.DataFrame, subset: s
                 )
             ),
         },
+        "throughput_by_decision": throughput_by_decision,
         "decode_throughput": {
             "value": (
                 (
@@ -699,9 +829,10 @@ def overall_analysis(server_df: pl.DataFrame, client_df: pl.DataFrame, subset: s
     }
 
 
-def print_table(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: str, gpu_summary: dict | None = None, output_dir: Path | None = None):
+def print_table(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: str, gpu_summary: dict | None = None, router_decisions: dict | None = None, output_dir: Path | None = None):
     console = Console(record=True)
-    metrics = overall_analysis(server_df, client_df, subset)
+    req_to_decision = router_decisions.get("req_to_decision") if router_decisions else None
+    metrics = overall_analysis(server_df, client_df, subset, req_to_decision=req_to_decision)
 
     # ── Colour helpers ──
     def _fmt_ms(val: float) -> str:
@@ -739,8 +870,9 @@ def print_table(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: str, g
             _fmt_ms(se_vals[0]), _fmt_std(se_vals[1]),
         )
 
-    _lat_row("Router time",   metrics["edge_only"]["router_time"],  metrics["spec_edge"]["router_time"])
-    _lat_row("Prefill time",  metrics["edge_only"]["prefill_time"], metrics["spec_edge"]["prefill_time"])
+    _lat_row("Router time (block)",  metrics["edge_only"]["router_time"],      metrics["spec_edge"]["router_time"])
+    _lat_row("Router time (pure)",   metrics["edge_only"]["router_pure_time"], metrics["spec_edge"]["router_pure_time"])
+    _lat_row("Prefill time",         metrics["edge_only"]["prefill_time"],     metrics["spec_edge"]["prefill_time"])
     lat.add_section()
 
     # TTFT — Edge-Only has one, SpecEdge has Draft + Overall
@@ -750,9 +882,14 @@ def print_table(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: str, g
         "[dim]—[/dim]", "",
     )
     lat.add_row(
-        "Overall TTFT",
+        "Overall TTFT (max)",
         _fmt_ms(metrics["edge_only"]["overall_ttft"][0]), _fmt_std(metrics["edge_only"]["overall_ttft"][1]),
         _fmt_ms(metrics["spec_edge"]["overall_ttft"][0]), _fmt_std(metrics["spec_edge"]["overall_ttft"][1]),
+    )
+    lat.add_row(
+        "Overall TTFT (serial)",
+        _fmt_ms(metrics["edge_only"]["overall_ttft_serial"][0]), _fmt_std(metrics["edge_only"]["overall_ttft_serial"][1]),
+        _fmt_ms(metrics["spec_edge"]["overall_ttft_serial"][0]), _fmt_std(metrics["spec_edge"]["overall_ttft_serial"][1]),
     )
     lat.add_row(
         "Draft TTFT",
@@ -875,8 +1012,29 @@ def print_table(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: str, g
     perf.add_row("  Server running time", f"{metrics['running_time']['server']:.3f} s", "")
     perf.add_row("  Edge running time",   f"{metrics['running_time']['edge'] / 1000:.3f} s", "")
     perf.add_row("  Throughput",          f"[bold green]{metrics['throughput']['value']:.3f} tokens/s[/bold green]", "")
-    perf.add_row("  Prefill throughput",  f"[bold green]{metrics['prefill_throughput']['value']:.3f} tokens/s[/bold green]", "")
-    perf.add_row("  Decode throughput",   f"[bold green]{metrics['decode_throughput']['value']:.3f} tokens/s[/bold green]", "")
+
+    # Per-decision prefill / decode throughput breakdown
+    tbd = metrics["throughput_by_decision"]
+    for label, key in [
+        ("edge-only",          "edge"),
+        ("edge-only thinking", "edge_thinking"),
+        ("specedge",           "specedge"),
+    ]:
+        d = tbd[key]
+        if d["prefill_tokens"] == 0 and d["decode_tokens"] == 0:
+            continue
+        perf.add_row(
+            f"  Prefill thpt ({label})",
+            f"[green]{d['prefill']:.3f} tokens/s[/green]",
+            f"[dim]{d['prefill_tokens']:,} tok / {d['prefill_time_s']:.3f} s[/dim]",
+        )
+        perf.add_row(
+            f"  Decode thpt ({label})",
+            f"[green]{d['decode']:.3f} tokens/s[/green]",
+            f"[dim]{d['decode_tokens']:,} tok / {d['decode_time_s']:.3f} s[/dim]",
+        )
+    perf.add_row("  Prefill throughput",  f"[bold green]{metrics['prefill_throughput']['value']:.3f} tokens/s[/bold green]", "[dim]overall[/dim]")
+    perf.add_row("  Decode throughput",   f"[bold green]{metrics['decode_throughput']['value']:.3f} tokens/s[/bold green]", "[dim]overall[/dim]")
     perf.add_row("  Server cost",         f"${metrics['cost']['server']:.3f}", "")
     perf.add_row("  Edge cost",           f"${metrics['cost']['edge']:.3f}", "")
     perf.add_row("  $/1M tokens",         f"[bold yellow]${dpm:.3f}[/bold yellow]", "")
@@ -931,17 +1089,50 @@ def print_table(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: str, g
 
             console.print(gpu)
 
+    # ════════════════════════════════════════════
+    #  Table 4: Router Decisions
+    # ════════════════════════════════════════════
+    if router_decisions:
+        total = router_decisions["total"]
+        counts = router_decisions["counts"]
+        other = router_decisions["other"]
+
+        rd = Table(
+            title="[bold cyan]🧭 Router Decisions[/bold cyan]",
+            show_header=True,
+            header_style="bold",
+            border_style="bright_black",
+            padding=(0, 1),
+        )
+        rd.add_column("Decision", style="white", min_width=20)
+        rd.add_column("Count", justify="right", min_width=8)
+        rd.add_column("Share", justify="right", min_width=10)
+
+        def _pct(n: int) -> str:
+            return f"{(100.0 * n / total):.1f}%" if total else "—"
+
+        rd.add_row("edge_thinking",   str(counts["edge_thinking"]), _pct(counts["edge_thinking"]))
+        rd.add_row("edge",            str(counts["edge"]),          _pct(counts["edge"]))
+        rd.add_row("specedge",        str(counts["specedge"]),      _pct(counts["specedge"]))
+        for label, n in sorted(other.items()):
+            rd.add_row(f"[dim]{label}[/dim]", str(n), _pct(n))
+        rd.add_section()
+        rd.add_row("[bold]total[/bold]", f"[bold]{total}[/bold]", "")
+
+        console.print(rd)
+
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
         (output_dir / "results_table.txt").write_text(console.export_text())
 
 
-def plain_text_print(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: str, output_dir: Path | None = None):
+def plain_text_print(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: str, output_dir: Path | None = None, router_decisions: dict | None = None):
     """
     Print the metrics in a plain text format.
     Some metrics are not printed in plain text format due to simplification.
     """
-    metrics = overall_analysis(server_df, client_df, subset)
+    req_to_decision = router_decisions.get("req_to_decision") if router_decisions else None
+    metrics = overall_analysis(server_df, client_df, subset, req_to_decision=req_to_decision)
 
     values = [
         # Client Draft Latency (ms)
@@ -998,10 +1189,17 @@ def plain_text_print(client_df: pl.DataFrame, server_df: pl.DataFrame, subset: s
         else 0.0
     )
     values.append(f"{cost_per_1m_tokens_val:.3f}")
-    # Prefill throughput (tokens/s)
+    # Prefill throughput (tokens/s) — overall
     values.append(f"{metrics['prefill_throughput']['value']:.3f}")
-    # Decode throughput (tokens/s)
+    # Decode throughput (tokens/s) — overall
     values.append(f"{metrics['decode_throughput']['value']:.3f}")
+    # Per-decision prefill / decode throughput (tokens/s):
+    # edge_prefill, edge_decode, edge_thinking_prefill, edge_thinking_decode,
+    # specedge_prefill, specedge_decode
+    for key in ("edge", "edge_thinking", "specedge"):
+        d = metrics["throughput_by_decision"][key]
+        values.append(f"{d['prefill']:.3f}")
+        values.append(f"{d['decode']:.3f}")
 
     line = "\t".join(values)
     print(line)
@@ -1050,8 +1248,9 @@ if __name__ == "__main__":
 
     client_df, server_df = load_data(data_folder_path)
     gpu_summary = load_gpu_summary(data_folder_path)
+    router_decisions = load_router_decisions(data_folder_path)
 
     if args.plain:
-        plain_text_print(client_df, server_df, subset, output_dir=data_folder_path)
+        plain_text_print(client_df, server_df, subset, output_dir=data_folder_path, router_decisions=router_decisions)
     else:
-        print_table(client_df, server_df, subset, gpu_summary=gpu_summary, output_dir=data_folder_path)
+        print_table(client_df, server_df, subset, gpu_summary=gpu_summary, router_decisions=router_decisions, output_dir=data_folder_path)
